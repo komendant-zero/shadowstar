@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/mlkem"
 	"encoding/binary"
 	"fmt"
@@ -505,11 +506,16 @@ func TestAuthenticatedHybridPQHandshake(t *testing.T) {
 			return
 		}
 		mlkemShared, mlkemCT := ek.Encapsulate()
-		sharedSecret := append(mlkemShared, x25519Shared...)
 		serverKeyShare := append(mlkemCT, sPub...)
+		sharedSecret := CombineHybridSharedSecret(mlkemShared, x25519Shared, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
 
 		transcriptHash := ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
 		cKey, sKey, cIV, sIV, err := DeriveSessionKeysWithTranscript(sharedSecret, masterKey, transcriptHash)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		cFinKey, sFinKey, err := DeriveFinishedKeys(sharedSecret, masterKey, transcriptHash)
 		if err != nil {
 			serverErr <- err
 			return
@@ -528,12 +534,13 @@ func TestAuthenticatedHybridPQHandshake(t *testing.T) {
 		}
 		fc.EncapsulateTLS = true
 
-		if err := fc.WriteFrame(0, FramePong, RandomBytes(32)); err != nil {
+		if err := fc.WriteFrame(0, FramePong, ComputeFinishedMAC(sFinKey, "shadowstar-server-finished", transcriptHash)); err != nil {
 			serverErr <- err
 			return
 		}
-		_, fType, _, err := fc.ReadFrame()
-		if err != nil || fType != FramePong {
+		_, fType, finPayload, err := fc.ReadFrame()
+		expectedClientFin := ComputeFinishedMAC(cFinKey, "shadowstar-client-finished", transcriptHash)
+		if err != nil || fType != FramePong || !hmac.Equal(finPayload, expectedClientFin) {
 			serverErr <- fmt.Errorf("client confirmation failed: %v", err)
 			return
 		}
@@ -552,6 +559,10 @@ func TestAuthenticatedHybridPQHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeriveSessionKeysWithTranscript failed: %v", err)
 	}
+	cFinKey, sFinKey, err := DeriveFinishedKeys(hsRes.SharedSecret, masterKey, hsRes.TranscriptHash)
+	if err != nil {
+		t.Fatalf("DeriveFinishedKeys failed: %v", err)
+	}
 
 	fc, err := NewSecureFrameConn(clientConn, cKey, cIV, sKey, sIV)
 	if err != nil {
@@ -559,14 +570,15 @@ func TestAuthenticatedHybridPQHandshake(t *testing.T) {
 	}
 	fc.EncapsulateTLS = true
 
-	_, fType, _, err := fc.ReadFrame()
-	if err != nil || fType != FramePong {
+	_, fType, finPayload, err := fc.ReadFrame()
+	expectedServerFin := ComputeFinishedMAC(sFinKey, "shadowstar-server-finished", hsRes.TranscriptHash)
+	if err != nil || fType != FramePong || !hmac.Equal(finPayload, expectedServerFin) {
 		t.Fatalf("server confirmation failed: %v", err)
 	}
 	if _, err := clientConn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
 		t.Fatalf("client CCS write failed: %v", err)
 	}
-	if err := fc.WriteFrame(0, FramePong, RandomBytes(32)); err != nil {
+	if err := fc.WriteFrame(0, FramePong, ComputeFinishedMAC(cFinKey, "shadowstar-client-finished", hsRes.TranscriptHash)); err != nil {
 		t.Fatalf("client confirmation write failed: %v", err)
 	}
 

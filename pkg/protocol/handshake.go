@@ -53,8 +53,9 @@ const (
 	MLKEM768HybridClientShareLen = MLKEM768PubKeyLen + 32     // 1216
 	MLKEM768HybridServerShareLen = MLKEM768CiphertextLen + 32 // 1120
 
-	AuthTagLen = 16
-	AuthWindow = 900 // seconds validity window for handshake replay defense (15 minutes)
+	AuthTagLen       = 16
+	AuthWindow       = 120    // seconds validity window for handshake replay defense (2 minutes)
+	maxReplayEntries = 100000 // bound replay cache memory against DoS
 )
 
 var greaseValues = [...]uint16{
@@ -135,7 +136,7 @@ func (r *ReplayDetector) CheckAndAdd(sessionID []byte) bool {
 	defer r.mu.Unlock()
 
 	now := time.Now().Unix()
-	if time.Since(r.cleanup) > 2*time.Minute {
+	if time.Since(r.cleanup) > 30*time.Second || len(r.seen) >= maxReplayEntries {
 		cutoff := now - AuthWindow
 		for k, ts := range r.seen {
 			if ts < cutoff {
@@ -143,6 +144,10 @@ func (r *ReplayDetector) CheckAndAdd(sessionID []byte) bool {
 			}
 		}
 		r.cleanup = time.Now()
+	}
+
+	if len(r.seen) >= maxReplayEntries {
+		return false
 	}
 
 	var key [16]byte
@@ -844,9 +849,7 @@ func PerformClientHandshake(conn net.Conn, masterKey []byte, sni string, enableC
 		if err != nil {
 			return nil, fmt.Errorf("mlkem decapsulate failed: %w", err)
 		}
-		sharedSecret = make([]byte, len(mlkemShared)+len(x25519Shared))
-		copy(sharedSecret, mlkemShared)
-		copy(sharedSecret[len(mlkemShared):], x25519Shared)
+		sharedSecret = CombineHybridSharedSecret(mlkemShared, x25519Shared, clientPub, clientMLKEMPub, parsedSH.ServerKeyShare)
 		usedMLKEM = true
 	}
 

@@ -96,6 +96,46 @@ func DeriveSessionKeysWithTranscript(sharedSecret, salt, transcriptHash []byte) 
 	return clientKey, serverKey, clientIV, serverIV, nil
 }
 
+// CombineHybridSharedSecret performs domain-separated KEM combining for ML-KEM-768 and X25519
+// bound to the public key shares (following X-Wing / IETF hybrid KEM combiner design).
+func CombineHybridSharedSecret(mlkemShared, x25519Shared, clientPub, clientMLKEMPub, serverKeyShare []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte("shadowstar-hybrid-kem-v1"))
+	writeLP := func(b []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeLP(mlkemShared)
+	writeLP(x25519Shared)
+	writeLP(clientPub)
+	writeLP(clientMLKEMPub)
+	writeLP(serverKeyShare)
+	return h.Sum(nil)
+}
+
+// DeriveFinishedKeys derives dedicated Finished MAC keys for client and server key-confirmation.
+func DeriveFinishedKeys(sharedSecret, salt, transcriptHash []byte) (clientFinishedKey, serverFinishedKey []byte, err error) {
+	prk := HKDFExtract(salt, sharedSecret)
+	info := make([]byte, 0, len("shadowstar-finished-v1")+len(transcriptHash))
+	info = append(info, "shadowstar-finished-v1"...)
+	info = append(info, transcriptHash...)
+	km, err := HKDFExpand(prk, info, KeySize*2)
+	if err != nil {
+		return nil, nil, err
+	}
+	return km[0:KeySize], km[KeySize : KeySize*2], nil
+}
+
+// ComputeFinishedMAC computes a transcript-bound Finished authenticator tag.
+func ComputeFinishedMAC(finishedKey []byte, roleLabel string, transcriptHash []byte) []byte {
+	h := hmac.New(sha256.New, finishedKey)
+	h.Write([]byte(roleLabel))
+	h.Write(transcriptHash)
+	return h.Sum(nil)
+}
+
 // GenerateX25519KeyPair generates a new ephemeral X25519 keypair
 func GenerateX25519KeyPair() (*ecdh.PrivateKey, []byte, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -177,9 +217,7 @@ func NormalizeMasterKey(rawKey string) (primaryKey []byte, legacyKey []byte) {
 			decoded[i] = (hi << 4) | lo
 		}
 		if isHex {
-			// primaryKey is the true cryptographically decoded 256-bit key
-			// legacyKey is the first 32 ASCII characters (for backward compatibility with old servers)
-			return decoded, trimmed[:32]
+			return decoded, nil
 		}
 	}
 

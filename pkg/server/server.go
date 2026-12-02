@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/hmac"
 	"crypto/mlkem"
 	"encoding/binary"
 	"fmt"
@@ -223,20 +224,24 @@ func (s *Server) handleConnection(clientConn net.Conn) {
 		}
 		var mlkemShared []byte
 		mlkemShared, mlkemCiphertext = ek.Encapsulate()
-		sharedSecret = make([]byte, len(mlkemShared)+len(x25519Shared))
-		copy(sharedSecret, mlkemShared)
-		copy(sharedSecret[len(mlkemShared):], x25519Shared)
 
 		serverKeyShare = make([]byte, protocol.MLKEM768HybridServerShareLen)
 		copy(serverKeyShare[:protocol.MLKEM768CiphertextLen], mlkemCiphertext)
 		copy(serverKeyShare[protocol.MLKEM768CiphertextLen:], serverPub)
+
+		sharedSecret = protocol.CombineHybridSharedSecret(mlkemShared, x25519Shared, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
 	}
 
-	// Derive Bidirectional Session Keys bound to handshake transcript
+	// Derive Bidirectional Session Keys & Finished Keys bound to handshake transcript
 	transcriptHash := protocol.ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
 	clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(sharedSecret, activeKey, transcriptHash)
 	if err != nil {
 		log.Printf("[ShadowStar-Server] DeriveSessionKeys error: %v", err)
+		return
+	}
+	clientFinishedKey, serverFinishedKey, err := protocol.DeriveFinishedKeys(sharedSecret, activeKey, transcriptHash)
+	if err != nil {
+		log.Printf("[ShadowStar-Server] DeriveFinishedKeys error: %v", err)
 		return
 	}
 
@@ -255,16 +260,18 @@ func (s *Server) handleConnection(clientConn net.Conn) {
 	}
 	frameConn.EncapsulateTLS = true
 
-	// Send encrypted server key-confirmation record (mimics TLS 1.3 encrypted server flight)
-	if err := frameConn.WriteFrame(0, protocol.FramePong, protocol.RandomBytes(64)); err != nil {
+	// Send transcript-bound Server Finished MAC (mimics TLS 1.3 encrypted server flight)
+	serverFinished := protocol.ComputeFinishedMAC(serverFinishedKey, "shadowstar-server-finished", transcriptHash)
+	if err := frameConn.WriteFrame(0, protocol.FramePong, serverFinished); err != nil {
 		return
 	}
 
-	// Wait for client's encrypted key-confirmation record (Client Finished)
+	// Wait for and verify client's transcript-bound Finished MAC
 	_ = clientConn.SetReadDeadline(time.Now().Add(7 * time.Second))
-	_, fType, _, err := frameConn.ReadFrame()
+	_, fType, finPayload, err := frameConn.ReadFrame()
 	_ = clientConn.SetReadDeadline(time.Time{})
-	if err != nil || fType != protocol.FramePong {
+	expectedClientFinished := protocol.ComputeFinishedMAC(clientFinishedKey, "shadowstar-client-finished", transcriptHash)
+	if err != nil || fType != protocol.FramePong || !hmac.Equal(finPayload, expectedClientFinished) {
 		return
 	}
 

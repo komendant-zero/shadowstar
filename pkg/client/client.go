@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"crypto/hmac"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -655,12 +656,19 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			continue
 		}
 
-		// Derive Bidirectional Session Keys bound to handshake transcript
+		// Derive Bidirectional Session Keys & Finished Keys bound to handshake transcript
 		clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(hsRes.SharedSecret, usedKey, hsRes.TranscriptHash)
 		if err != nil {
 			conn.Close()
 			sniMgr.ReportFailure(selectedSNI, err)
 			lastErr = fmt.Errorf("derive keys failed: %w", err)
+			continue
+		}
+		clientFinishedKey, serverFinishedKey, err := protocol.DeriveFinishedKeys(hsRes.SharedSecret, usedKey, hsRes.TranscriptHash)
+		if err != nil {
+			conn.Close()
+			sniMgr.ReportFailure(selectedSNI, err)
+			lastErr = fmt.Errorf("derive finished keys failed: %w", err)
 			continue
 		}
 
@@ -674,14 +682,15 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 		}
 		frameConn.EncapsulateTLS = true
 
-		// Verify server's encrypted key-confirmation record and send client's Finished record
+		// Verify server's transcript-bound Finished MAC and send client's Finished MAC
 		_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
-		_, fType, _, err := frameConn.ReadFrame()
+		_, fType, finPayload, err := frameConn.ReadFrame()
 		_ = conn.SetReadDeadline(time.Time{})
-		if err != nil || fType != protocol.FramePong {
+		expectedServerFinished := protocol.ComputeFinishedMAC(serverFinishedKey, "shadowstar-server-finished", hsRes.TranscriptHash)
+		if err != nil || fType != protocol.FramePong || !hmac.Equal(finPayload, expectedServerFinished) {
 			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, fmt.Errorf("server key confirmation failed: %v", err))
-			lastErr = fmt.Errorf("server key confirmation failed: %v", err)
+			sniMgr.ReportFailure(selectedSNI, fmt.Errorf("server finished verification failed: %v", err))
+			lastErr = fmt.Errorf("server finished verification failed: %v", err)
 			continue
 		}
 		if _, err := conn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
@@ -690,10 +699,11 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			lastErr = fmt.Errorf("client CCS write failed: %w", err)
 			continue
 		}
-		if err := frameConn.WriteFrame(0, protocol.FramePong, protocol.RandomBytes(64)); err != nil {
+		clientFinished := protocol.ComputeFinishedMAC(clientFinishedKey, "shadowstar-client-finished", hsRes.TranscriptHash)
+		if err := frameConn.WriteFrame(0, protocol.FramePong, clientFinished); err != nil {
 			conn.Close()
 			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("client key confirmation failed: %w", err)
+			lastErr = fmt.Errorf("client finished write failed: %w", err)
 			continue
 		}
 

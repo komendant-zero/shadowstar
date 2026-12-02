@@ -227,8 +227,8 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 			}
 			var mlkemShared []byte
 			mlkemShared, mlkemCT = ek.Encapsulate()
-			sharedSecret = append(mlkemShared, x25519Shared...)
 			serverKeyShare = append(mlkemCT, serverPub...)
+			sharedSecret = CombineHybridSharedSecret(mlkemShared, x25519Shared, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
 		}
 
 		transcriptHash := ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)

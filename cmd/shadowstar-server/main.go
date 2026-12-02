@@ -24,8 +24,11 @@ func main() {
 	configPath := flag.String("c", "", "Path to server config JSON")
 	listenAddr := flag.String("listen", ":443", "Server listen address")
 	masterKey := flag.String("key", "", "Master secret key (32 bytes)")
+	certFile := flag.String("cert", "", "Path to TLS certificate PEM")
+	keyFile := flag.String("tls-key", "", "Path to TLS private key PEM")
+	clientCAFile := flag.String("client-ca", "", "Optional CA PEM for mTLS client verification")
 	fallback := flag.String("fallback", "www.microsoft.com:443", "Decoy target for active probing defense")
-	sni := flag.String("sni", "www.microsoft.com", "Camouflaged SNI domain")
+	sni := flag.String("sni", "www.microsoft.com", "TLS domain name")
 	verbose := flag.Bool("v", false, "Enable verbose logging")
 	genConfig := flag.Bool("gen-config", false, "Generate new secure credentials and connection link")
 	serverIP := flag.String("ip", "YOUR_SERVER_IP", "Public IP for link generation")
@@ -62,6 +65,9 @@ func main() {
 		cfg = server.Config{
 			ListenAddr:     *listenAddr,
 			MasterKey:      *masterKey,
+			CertFile:       *certFile,
+			KeyFile:        *keyFile,
+			ClientCAFile:   *clientCAFile,
 			FallbackTarget: *fallback,
 			SNI:            *sni,
 			Verbose:        *verbose,

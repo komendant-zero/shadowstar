@@ -1,13 +1,22 @@
 package client
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/shadowstar/shadowstar/pkg/protocol"
 	"github.com/shadowstar/shadowstar/pkg/server"
 )
 
@@ -258,8 +267,54 @@ func TestCandidateSelection_LowestLatency(t *testing.T) {
 	}
 }
 
+func generateHealthTestTLS(t *testing.T, dnsName string) (*tls.Config, string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Health Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate server key: %v", err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{dnsName},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{protocol.ALPNProtocol},
+	}, string(caPEM)
+}
+
 func TestRecoveryProbing(t *testing.T) {
-	// Start genuine server instance for live handshake probing
+	// Start genuine server instance for live TLS 1.3 handshake probing
 	srvListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Failed to bind server listener: %v", err)
@@ -267,13 +322,14 @@ func TestRecoveryProbing(t *testing.T) {
 	serverAddr := srvListener.Addr().String()
 	srvListener.Close()
 
+	srvTLS, caPEM := generateHealthTestTLS(t, "shadowstar.test")
 	masterKey := "TestRecoveryMasterKey2026Valid1234"
 	srvCfg := &server.Config{
-		ListenAddr:     serverAddr,
-		MasterKey:      masterKey,
-		FallbackTarget: "www.microsoft.com:443",
-		SNI:            "www.microsoft.com",
-		Verbose:        false,
+		ListenAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		TLSConfig:  srvTLS,
+		Verbose:    false,
 	}
 	srv, err := server.NewServer(srvCfg)
 	if err != nil {
@@ -287,13 +343,12 @@ func TestRecoveryProbing(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	recoveredNode := ServerProfile{
-		ID:            "recovered-node",
-		Name:          "Recovered Node",
-		ServerAddr:    serverAddr,
-		MasterKey:     masterKey,
-		SNI:           "www.microsoft.com",
-		EnableChunker: false,
-		PaddingLen:    64,
+		ID:         "recovered-node",
+		Name:       "Recovered Node",
+		ServerAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		CACert:     caPEM,
 	}
 
 	cli, err := NewClient(recoveredNode, "127.0.0.1:0", "127.0.0.1:0")

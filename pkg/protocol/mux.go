@@ -119,9 +119,9 @@ func (s *MuxStream) Close() error {
 	return nil
 }
 
-func (s *MuxStream) LocalAddr() net.Addr                { return s.session.LocalAddr() }
-func (s *MuxStream) RemoteAddr() net.Addr               { return s.session.RemoteAddr() }
-func (s *MuxStream) SetDeadline(t time.Time) error      { return s.SetReadDeadline(t) }
+func (s *MuxStream) LocalAddr() net.Addr           { return s.session.LocalAddr() }
+func (s *MuxStream) RemoteAddr() net.Addr          { return s.session.RemoteAddr() }
+func (s *MuxStream) SetDeadline(t time.Time) error { return s.SetReadDeadline(t) }
 func (s *MuxStream) SetReadDeadline(t time.Time) error {
 	if t.IsZero() {
 		s.readDeadline.Store(0)
@@ -132,9 +132,9 @@ func (s *MuxStream) SetReadDeadline(t time.Time) error {
 }
 func (s *MuxStream) SetWriteDeadline(t time.Time) error { return nil }
 
-// MuxSession coordinates multiplexed streams over a SecureFrameConn
+// MuxSession coordinates multiplexed streams over a FrameConn
 type MuxSession struct {
-	frameConn  *SecureFrameConn
+	frameConn  *FrameConn
 	underlying net.Conn
 	isClient   bool
 	nextID     atomic.Uint32
@@ -145,7 +145,7 @@ type MuxSession struct {
 }
 
 // NewMuxSession creates a multiplexing session
-func NewMuxSession(frameConn *SecureFrameConn, underlying net.Conn, isClient bool) *MuxSession {
+func NewMuxSession(frameConn *FrameConn, underlying net.Conn, isClient bool) *MuxSession {
 	sess := &MuxSession{
 		frameConn:  frameConn,
 		underlying: underlying,

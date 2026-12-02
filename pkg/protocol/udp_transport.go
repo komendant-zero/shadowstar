@@ -17,14 +17,14 @@ import (
 )
 
 const (
-	// DTLS Record Header Constants for Deep Packet Inspection Camouflage
-	DTLSContentTypeChangeCipherSpec = 0x14
-	DTLSContentTypeAlert            = 0x15
-	DTLSContentTypeHandshake        = 0x16
-	DTLSContentTypeApplicationData  = 0x17
+	// ShadowStar custom reliable UDP packet header constants (not DTLS)
+	UDPPacketTypeKeepalive byte = 0x14
+	UDPPacketTypeClose     byte = 0x15
+	UDPPacketTypeHandshake byte = 0x16
+	UDPPacketTypeData      byte = 0x17
 
-	DTLSVersion12Major = 0xfe
-	DTLSVersion12Minor = 0xfd
+	UDPPacketMagicMajor byte = 0x53 // 'S'
+	UDPPacketMagicMinor byte = 0x54 // 'T'
 
 	// Transport Control Flags
 	FlagSYN  byte = 0x01
@@ -33,30 +33,30 @@ const (
 	FlagFIN  byte = 0x08
 	FlagPING byte = 0x10
 
-	MaxUDPPacketSize = 1280
-	UDPHeaderSize    = 18
-	MaxPayloadPerPkt = MaxUDPPacketSize - UDPHeaderSize // 1262 bytes
-	DefaultRTO       = 100 * time.Millisecond
-	MaxRTO           = 800 * time.Millisecond
-	KeepalivePeriod  = 10 * time.Second
+	MaxUDPPacketSize   = 1280
+	UDPHeaderSize      = 18
+	MaxPayloadPerPkt   = MaxUDPPacketSize - UDPHeaderSize // 1262 bytes
+	DefaultRTO         = 100 * time.Millisecond
+	MaxRTO             = 800 * time.Millisecond
+	KeepalivePeriod    = 10 * time.Second
 	SessionIdleTimeout = 60 * time.Second
 )
 
 var (
-	ErrSessionClosed   = errors.New("udp session closed")
-	ErrSessionTimeout  = errors.New("udp session timed out")
+	ErrSessionClosed  = errors.New("udp session closed")
+	ErrSessionTimeout = errors.New("udp session timed out")
 	ErrListenerClosed = errors.New("udp listener closed")
 )
 
 // unackedPacket tracks sent packets awaiting acknowledgment
 type unackedPacket struct {
-	seq    uint32
-	wire   []byte
-	sentAt time.Time
+	seq     uint32
+	wire    []byte
+	sentAt  time.Time
 	retries int
 }
 
-// UDPSession implements net.Conn over reliable, ordered, DTLS-camouflaged UDP
+// UDPSession implements net.Conn over ShadowStar's custom reliable, ordered UDP transport.
 type UDPSession struct {
 	rawConn   *net.UDPConn
 	raddr     *net.UDPAddr
@@ -65,17 +65,17 @@ type UDPSession struct {
 	isServer  bool
 
 	// Send state
-	sendMu    sync.Mutex
-	sendNext  uint32
-	unacked   map[uint32]*unackedPacket
-	rto       time.Duration
+	sendMu   sync.Mutex
+	sendNext uint32
+	unacked  map[uint32]*unackedPacket
+	rto      time.Duration
 
 	// Receive state
-	recvMu    sync.Mutex
-	recvNext  uint32
-	recvBuf   map[uint32][]byte
-	readBuf   bytes.Buffer
-	readCond  *sync.Cond
+	recvMu   sync.Mutex
+	recvNext uint32
+	recvBuf  map[uint32][]byte
+	readBuf  bytes.Buffer
+	readCond *sync.Cond
 
 	// Handshake
 	handshakeDone chan struct{}
@@ -97,13 +97,13 @@ type UDPSession struct {
 
 func newUDPSession(rawConn *net.UDPConn, raddr *net.UDPAddr, sessID uint32, isServer bool, onClose func(uint32, string)) *UDPSession {
 	s := &UDPSession{
-		rawConn:   rawConn,
-		raddr:     raddr,
-		laddr:     rawConn.LocalAddr(),
-		sessionID: sessID,
-		isServer:  isServer,
-		sendNext:  1,
-		unacked:   make(map[uint32]*unackedPacket),
+		rawConn:       rawConn,
+		raddr:         raddr,
+		laddr:         rawConn.LocalAddr(),
+		sessionID:     sessID,
+		isServer:      isServer,
+		sendNext:      1,
+		unacked:       make(map[uint32]*unackedPacket),
 		rto:           DefaultRTO,
 		recvNext:      1,
 		recvBuf:       make(map[uint32][]byte),
@@ -120,22 +120,22 @@ func newUDPSession(rawConn *net.UDPConn, raddr *net.UDPAddr, sessID uint32, isSe
 	return s
 }
 
-// buildPacket constructs an 18-byte DTLS-camouflaged header followed by payload
+// buildPacket constructs an 18-byte custom reliable UDP header followed by payload.
 func (s *UDPSession) buildPacket(seq uint32, ack uint32, flags byte, payload []byte) []byte {
-	cType := byte(DTLSContentTypeApplicationData)
+	cType := UDPPacketTypeData
 	if flags&FlagSYN != 0 {
-		cType = DTLSContentTypeHandshake
+		cType = UDPPacketTypeHandshake
 	} else if flags&FlagFIN != 0 {
-		cType = DTLSContentTypeAlert
+		cType = UDPPacketTypeClose
 	} else if flags&FlagPING != 0 {
-		cType = DTLSContentTypeChangeCipherSpec
+		cType = UDPPacketTypeKeepalive
 	}
 
 	payloadLen := len(payload)
 	pkt := make([]byte, UDPHeaderSize+payloadLen)
 	pkt[0] = cType
-	pkt[1] = DTLSVersion12Major
-	pkt[2] = DTLSVersion12Minor
+	pkt[1] = UDPPacketMagicMajor
+	pkt[2] = UDPPacketMagicMinor
 	binary.BigEndian.PutUint32(pkt[3:7], s.sessionID)
 	binary.BigEndian.PutUint32(pkt[7:11], seq)
 	binary.BigEndian.PutUint32(pkt[11:15], ack)
@@ -436,9 +436,12 @@ func (s *UDPSession) Close() error {
 	return nil
 }
 
-func (s *UDPSession) LocalAddr() net.Addr                { return s.laddr }
-func (s *UDPSession) RemoteAddr() net.Addr               { return s.raddr }
-func (s *UDPSession) SetDeadline(t time.Time) error      { _ = s.SetReadDeadline(t); return s.SetWriteDeadline(t) }
+func (s *UDPSession) LocalAddr() net.Addr  { return s.laddr }
+func (s *UDPSession) RemoteAddr() net.Addr { return s.raddr }
+func (s *UDPSession) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.SetWriteDeadline(t)
+}
 func (s *UDPSession) SetReadDeadline(t time.Time) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
@@ -601,9 +604,9 @@ func (l *UDPListener) readLoop(conn *net.UDPConn) {
 			} else {
 				// Stray packet from unknown or expired session: reply with FIN so client knows to reconnect
 				rstPkt := make([]byte, UDPHeaderSize)
-				rstPkt[0] = DTLSContentTypeAlert
-				rstPkt[1] = DTLSVersion12Major
-				rstPkt[2] = DTLSVersion12Minor
+				rstPkt[0] = UDPPacketTypeClose
+				rstPkt[1] = UDPPacketMagicMajor
+				rstPkt[2] = UDPPacketMagicMinor
 				binary.BigEndian.PutUint32(rstPkt[3:7], sessID)
 				rstPkt[15] = FlagFIN
 				_, _ = conn.WriteToUDP(rstPkt, raddr)

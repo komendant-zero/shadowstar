@@ -323,8 +323,19 @@ func (h *healthMonitorImpl) ProbeNode(p *ServerProfile) bool {
 	defer conn.Close()
 
 	primaryKey, _ := protocol.NormalizeMasterKey(p.MasterKey)
-	res, hErr := protocol.PerformClientHandshake(conn, primaryKey, p.SNI, p.EnableChunker, p.PaddingLen, p.TimeOffset)
-	if hErr == nil && res != nil {
+	rootCAs, caErr := protocol.BuildClientCertPool(p.CACert)
+	if caErr != nil {
+		return false
+	}
+	serverName := p.SNI
+	if serverName == "" {
+		if host, _, splitErr := net.SplitHostPort(p.ServerAddr); splitErr == nil {
+			serverName = host
+		}
+	}
+	tlsConn, hErr := protocol.ClientTLSHandshakeAndAuth(conn, serverName, rootCAs, primaryKey, p.TimeOffset)
+	if hErr == nil && tlsConn != nil {
+		_ = tlsConn.Close()
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if !exists {

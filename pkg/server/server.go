@@ -1,8 +1,7 @@
 package server
 
 import (
-	"crypto/hmac"
-	"crypto/mlkem"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -17,18 +16,22 @@ import (
 
 // Config represents the server configuration
 type Config struct {
-	ListenAddr     string `json:"listen_addr"`
-	MasterKey      string `json:"master_key"`      // 32-byte hex or plain string
-	FallbackTarget string `json:"fallback_target"` // e.g. "www.microsoft.com:443"
-	SNI            string `json:"sni"`             // expected SNI or allowed decoy
-	Verbose        bool   `json:"verbose"`
+	ListenAddr     string      `json:"listen_addr"`
+	MasterKey      string      `json:"master_key"`      // 32-byte hex or plain string
+	CertFile       string      `json:"cert_file"`       // Path to TLS certificate PEM
+	KeyFile        string      `json:"key_file"`        // Path to TLS private key PEM
+	ClientCAFile   string      `json:"client_ca_file"`  // Optional CA PEM for mTLS client verification
+	FallbackTarget string      `json:"fallback_target"` // e.g. "www.microsoft.com:443"
+	SNI            string      `json:"sni"`             // Domain name matching the TLS certificate
+	Verbose        bool        `json:"verbose"`
+	TLSConfig      *tls.Config `json:"-"` // Optional pre-built TLS config (e.g. for tests)
 }
 
 // Server is the ShadowStar proxy server
 type Server struct {
 	config      *Config
 	masterKey   []byte
-	legacyKey   []byte
+	tlsConfig   *tls.Config
 	listener    net.Listener
 	udpListener *protocol.UDPListener
 	connLimit   chan struct{}
@@ -42,16 +45,22 @@ func NewServer(cfg *Config) (*Server, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = ":443"
 	}
-	if cfg.FallbackTarget == "" {
-		cfg.FallbackTarget = "www.microsoft.com:443"
-	}
 
-	primaryKey, legacyKey := protocol.NormalizeMasterKey(cfg.MasterKey)
+	primaryKey, _ := protocol.NormalizeMasterKey(cfg.MasterKey)
+
+	tlsCfg := cfg.TLSConfig
+	if tlsCfg == nil {
+		var err error
+		tlsCfg, err = protocol.LoadServerTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.ClientCAFile)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	return &Server{
 		config:    cfg,
 		masterKey: primaryKey,
-		legacyKey: legacyKey,
+		tlsConfig: tlsCfg,
 		connLimit: make(chan struct{}, 4096),
 	}, nil
 }
@@ -69,7 +78,7 @@ func (s *Server) Start() error {
 		log.Printf("[ShadowStar-Server] Notice: UDP transport unavailable on %s: %v", s.config.ListenAddr, err)
 	} else {
 		s.udpListener = udpL
-		log.Printf("[ShadowStar-Server] UDP Transport active on %s (DTLS Camouflage)", s.config.ListenAddr)
+		log.Printf("[ShadowStar-Server] UDP Transport active on %s (ShadowStar Reliable UDP)", s.config.ListenAddr)
 		go s.acceptUDPLoop()
 	}
 
@@ -139,144 +148,23 @@ func (s *Server) handleConnection(clientConn net.Conn) {
 		}
 	}
 
-	// Read initial TLS record header (5 bytes)
-	header := make([]byte, 5)
-	_ = clientConn.SetReadDeadline(time.Now().Add(7 * time.Second))
-	if _, err := io.ReadFull(clientConn, header); err != nil {
-		return
-	}
-
-	// Check if this looks like a TLS handshake (0x16 0x03 ...)
-	isTLS := (header[0] == protocol.TLSRecordHandshake && header[1] == 0x03)
-	if !isTLS {
-		// Not TLS - redirect immediately to fallback decoy
-		s.redirectToFallback(clientConn, header)
-		return
-	}
-
-	recordLen := int(binary.BigEndian.Uint16(header[3:5]))
-	if recordLen > 16384 {
-		s.redirectToFallback(clientConn, header)
-		return
-	}
-
-	body := make([]byte, recordLen)
-	if _, err := io.ReadFull(clientConn, body); err != nil {
-		s.redirectToFallback(clientConn, header)
-		return
-	}
-	_ = clientConn.SetReadDeadline(time.Time{})
-
-	fullHello := append(header, body...)
-	parsed, err := protocol.ParseClientHello(fullHello)
-	if err != nil || parsed == nil || len(parsed.ClientPub) != 32 {
-		// Malformed or unknown TLS handshake -> Active Probing decoy redirect!
-		s.redirectToFallback(clientConn, fullHello)
-		return
-	}
-
-	// Verify authentication tag embedded in TLS SessionID (with legacy key fallback)
-	activeKey := s.masterKey
-	validAuth := protocol.VerifyAuthSessionID(parsed.SessionID, activeKey, parsed.ClientPub, parsed.SNI)
-	if !validAuth && len(s.legacyKey) > 0 {
-		if protocol.VerifyAuthSessionID(parsed.SessionID, s.legacyKey, parsed.ClientPub, parsed.SNI) {
-			validAuth = true
-			activeKey = s.legacyKey
-		}
-	}
-	if !validAuth {
+	tlsConn, err := protocol.ServerTLSHandshakeAndAuth(clientConn, s.tlsConfig, s.masterKey)
+	if err != nil {
 		if s.config.Verbose {
-			log.Printf("[Probe-Shield] Active probe or unauthenticated TLS from %s (SNI: %s). Redirecting to %s",
-				clientConn.RemoteAddr(), parsed.SNI, s.config.FallbackTarget)
+			log.Printf("[Auth-Reject] TLS/auth failed from %s: %v", clientConn.RemoteAddr(), err)
 		}
-		s.redirectToFallback(clientConn, fullHello)
 		return
 	}
+	defer tlsConn.Close()
 
-	// Authenticated client!
 	if s.config.Verbose {
-		log.Printf("[Auth-OK] Valid ShadowStar handshake from %s (SNI: %s)", clientConn.RemoteAddr(), parsed.SNI)
+		log.Printf("[Auth-OK] Verified TLS 1.3 + client auth from %s (SNI: %s)", clientConn.RemoteAddr(), tlsConn.ConnectionState().ServerName)
 	}
 
-	// Generate Server's Ephemeral X25519 Keypair
-	serverPriv, serverPub, err := protocol.GenerateX25519KeyPair()
-	if err != nil {
-		log.Printf("[ShadowStar-Server] KeyGen error: %v", err)
-		return
-	}
+	frameConn := protocol.NewFrameConn(tlsConn)
 
-	// Compute X25519 Shared Secret via ECDH
-	x25519Shared, err := protocol.ComputeECDH(serverPriv, parsed.ClientPub)
-	if err != nil {
-		log.Printf("[ShadowStar-Server] ECDH error: %v", err)
-		return
-	}
-
-	// Perform ML-KEM-768 encapsulation if client sent X25519MLKEM768 hybrid share
-	sharedSecret := x25519Shared
-	var mlkemCiphertext []byte
-	serverKeyShare := serverPub
-	if len(parsed.ClientMLKEMPub) == protocol.MLKEM768PubKeyLen {
-		ek, err := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
-		if err != nil {
-			s.redirectToFallback(clientConn, fullHello)
-			return
-		}
-		var mlkemShared []byte
-		mlkemShared, mlkemCiphertext = ek.Encapsulate()
-
-		serverKeyShare = make([]byte, protocol.MLKEM768HybridServerShareLen)
-		copy(serverKeyShare[:protocol.MLKEM768CiphertextLen], mlkemCiphertext)
-		copy(serverKeyShare[protocol.MLKEM768CiphertextLen:], serverPub)
-
-		sharedSecret = protocol.CombineHybridSharedSecret(mlkemShared, x25519Shared, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
-	}
-
-	// Derive Bidirectional Session Keys & Finished Keys bound to handshake transcript
-	transcriptHash := protocol.ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
-	clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(sharedSecret, activeKey, transcriptHash)
-	if err != nil {
-		log.Printf("[ShadowStar-Server] DeriveSessionKeys error: %v", err)
-		return
-	}
-	clientFinishedKey, serverFinishedKey, err := protocol.DeriveFinishedKeys(sharedSecret, activeKey, transcriptHash)
-	if err != nil {
-		log.Printf("[ShadowStar-Server] DeriveFinishedKeys error: %v", err)
-		return
-	}
-
-	// Send authenticated ServerHello + ChangeCipherSpec
-	serverHello := protocol.BuildAuthenticatedServerHello(activeKey, serverPub, mlkemCiphertext, parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub)
-	if _, err := clientConn.Write(serverHello); err != nil {
-		log.Printf("[ShadowStar-Server] ServerHello write error: %v", err)
-		return
-	}
-
-	// Initialize secure frame connection with TLS 1.3 ApplicationData record encapsulation
-	frameConn, err := protocol.NewSecureFrameConn(clientConn, serverKey, serverIV, clientKey, clientIV)
-	if err != nil {
-		log.Printf("[ShadowStar-Server] FrameConn error: %v", err)
-		return
-	}
-	frameConn.EncapsulateTLS = true
-
-	// Send transcript-bound Server Finished MAC (mimics TLS 1.3 encrypted server flight)
-	serverFinished := protocol.ComputeFinishedMAC(serverFinishedKey, "shadowstar-server-finished", transcriptHash)
-	if err := frameConn.WriteFrame(0, protocol.FramePong, serverFinished); err != nil {
-		return
-	}
-
-	// Wait for and verify client's transcript-bound Finished MAC
-	_ = clientConn.SetReadDeadline(time.Now().Add(7 * time.Second))
-	_, fType, finPayload, err := frameConn.ReadFrame()
-	_ = clientConn.SetReadDeadline(time.Time{})
-	expectedClientFinished := protocol.ComputeFinishedMAC(clientFinishedKey, "shadowstar-client-finished", transcriptHash)
-	if err != nil || fType != protocol.FramePong || !hmac.Equal(finPayload, expectedClientFinished) {
-		return
-	}
-
-	// Initialize multiplexing session
-	muxSession := protocol.NewMuxSession(frameConn, clientConn, false)
+	// Initialize multiplexing session over tls.Conn
+	muxSession := protocol.NewMuxSession(frameConn, tlsConn, false)
 	defer muxSession.Close()
 
 	for {

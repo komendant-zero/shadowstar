@@ -2,9 +2,7 @@ package protocol
 
 import (
 	"bytes"
-	"crypto/mlkem"
 	"crypto/rand"
-	"encoding/binary"
 	"io"
 	"sync"
 	"testing"
@@ -166,6 +164,12 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 	}
 	defer listener.Close()
 
+	srvTLS, caPEM := generateTestTLSConfig(t, []string{sni})
+	rootCAs, err := BuildClientCertPool(caPEM)
+	if err != nil {
+		t.Fatalf("BuildClientCertPool failed: %v", err)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 
@@ -178,79 +182,14 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 			return
 		}
 
-		// Read TLS record header (5 bytes)
-		header := make([]byte, 5)
-		if _, err := io.ReadFull(conn, header); err != nil {
-			t.Errorf("server ReadFull header error: %v", err)
-			return
-		}
-
-		recordLen := int(binary.BigEndian.Uint16(header[3:5]))
-		body := make([]byte, recordLen)
-		if _, err := io.ReadFull(conn, body); err != nil {
-			t.Errorf("server ReadFull body error: %v", err)
-			return
-		}
-
-		fullHello := append(header, body...)
-		parsed, err := ParseClientHello(fullHello)
-		if err != nil || parsed == nil {
-			t.Errorf("ParseClientHello error: %v", err)
-			return
-		}
-
-		if !VerifyAuthSessionID(parsed.SessionID, masterKey, parsed.ClientPub, parsed.SNI) {
-			t.Errorf("VerifyAuthSessionID failed!")
-			return
-		}
-
-		serverPriv, serverPub, err := GenerateX25519KeyPair()
+		tlsSrv, err := ServerTLSHandshakeAndAuth(conn, srvTLS, masterKey)
 		if err != nil {
-			t.Errorf("GenerateX25519KeyPair error: %v", err)
+			t.Errorf("ServerTLSHandshakeAndAuth error: %v", err)
 			return
 		}
 
-		x25519Shared, err := ComputeECDH(serverPriv, parsed.ClientPub)
-		if err != nil {
-			t.Errorf("ComputeECDH error: %v", err)
-			return
-		}
-
-		sharedSecret := x25519Shared
-		var mlkemCT []byte
-		serverKeyShare := serverPub
-		if len(parsed.ClientMLKEMPub) == MLKEM768PubKeyLen {
-			ek, err := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
-			if err != nil {
-				t.Errorf("NewEncapsulationKey768 error: %v", err)
-				return
-			}
-			var mlkemShared []byte
-			mlkemShared, mlkemCT = ek.Encapsulate()
-			serverKeyShare = append(mlkemCT, serverPub...)
-			sharedSecret = CombineHybridSharedSecret(mlkemShared, x25519Shared, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
-		}
-
-		transcriptHash := ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
-		clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeysWithTranscript(sharedSecret, masterKey, transcriptHash)
-		if err != nil {
-			t.Errorf("DeriveSessionKeysWithTranscript error: %v", err)
-			return
-		}
-
-		serverHello := BuildAuthenticatedServerHello(masterKey, serverPub, mlkemCT, parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub)
-		if _, err := conn.Write(serverHello); err != nil {
-			t.Errorf("conn.Write serverHello error: %v", err)
-			return
-		}
-
-		frameConn, err := NewSecureFrameConn(conn, serverKey, serverIV, clientKey, clientIV)
-		if err != nil {
-			t.Errorf("NewSecureFrameConn error: %v", err)
-			return
-		}
-
-		sess := NewMuxSession(frameConn, conn, false)
+		frameConn := NewFrameConn(tlsSrv)
+		sess := NewMuxSession(frameConn, tlsSrv, false)
 
 		stream, err := sess.AcceptStream()
 		if err != nil {
@@ -284,22 +223,13 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 	}
 	defer clientConn.Close()
 
-	hsRes, err := PerformClientHandshake(clientConn, masterKey, sni, false, 0, 0)
+	tlsCli, err := ClientTLSHandshakeAndAuth(clientConn, sni, rootCAs, masterKey, 0)
 	if err != nil {
-		t.Fatalf("PerformClientHandshake failed: %v", err)
+		t.Fatalf("ClientTLSHandshakeAndAuth failed: %v", err)
 	}
 
-	clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeysWithTranscript(hsRes.SharedSecret, masterKey, hsRes.TranscriptHash)
-	if err != nil {
-		t.Fatalf("DeriveSessionKeysWithTranscript failed: %v", err)
-	}
-
-	frameConn, err := NewSecureFrameConn(clientConn, clientKey, clientIV, serverKey, serverIV)
-	if err != nil {
-		t.Fatalf("NewSecureFrameConn failed: %v", err)
-	}
-
-	sess := NewMuxSession(frameConn, clientConn, true)
+	frameConn := NewFrameConn(tlsCli)
+	sess := NewMuxSession(frameConn, tlsCli, true)
 	defer sess.Close()
 
 	stream, err := sess.OpenStream()

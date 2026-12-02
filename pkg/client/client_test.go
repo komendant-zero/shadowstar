@@ -247,13 +247,14 @@ func TestEndToEndProxyFlow(t *testing.T) {
 	serverAddr := srvListener.Addr().String()
 	srvListener.Close() // freed for server
 
+	srvTLS, caPEM := generateHealthTestTLS(t, "shadowstar.test")
 	masterKey := "TestMasterKeyForIntegrationTesting2026!"
 	srvCfg := &server.Config{
-		ListenAddr:     serverAddr,
-		MasterKey:      masterKey,
-		FallbackTarget: "www.microsoft.com:443",
-		SNI:            "www.microsoft.com",
-		Verbose:        false,
+		ListenAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		TLSConfig:  srvTLS,
+		Verbose:    false,
 	}
 	srv, err := server.NewServer(srvCfg)
 	if err != nil {
@@ -276,13 +277,12 @@ func TestEndToEndProxyFlow(t *testing.T) {
 	l2.Close()
 
 	profile := ServerProfile{
-		ID:            "test-node",
-		Name:          "Test Node",
-		ServerAddr:    serverAddr,
-		MasterKey:     masterKey,
-		SNI:           "www.microsoft.com",
-		EnableChunker: false, // fast in-process loopback test
-		PaddingLen:    32,
+		ID:         "test-node",
+		Name:       "Test Node",
+		ServerAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		CACert:     caPEM,
 	}
 
 	cli, err := NewClient(profile, socksAddr, httpAddr)
@@ -360,13 +360,14 @@ func TestEndToEndProxyFlow_UDPTransport(t *testing.T) {
 	serverAddr := srvListener.Addr().String()
 	srvListener.Close() // freed for server
 
+	srvTLS, caPEM := generateHealthTestTLS(t, "shadowstar.test")
 	masterKey := "TestMasterKeyForIntegrationTesting2026!"
 	srvCfg := &server.Config{
-		ListenAddr:     serverAddr,
-		MasterKey:      masterKey,
-		FallbackTarget: "www.microsoft.com:443",
-		SNI:            "www.microsoft.com",
-		Verbose:        false,
+		ListenAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		TLSConfig:  srvTLS,
+		Verbose:    false,
 	}
 	srv, err := server.NewServer(srvCfg)
 	if err != nil {
@@ -389,14 +390,13 @@ func TestEndToEndProxyFlow_UDPTransport(t *testing.T) {
 	l2.Close()
 
 	profile := ServerProfile{
-		ID:            "test-udp-node",
-		Name:          "Test UDP Node",
-		ServerAddr:    serverAddr,
-		MasterKey:     masterKey,
-		SNI:           "www.microsoft.com",
-		Transport:     "udp", // Explicitly test UDP transport!
-		EnableChunker: false,
-		PaddingLen:    32,
+		ID:         "test-udp-node",
+		Name:       "Test UDP Node",
+		ServerAddr: serverAddr,
+		MasterKey:  masterKey,
+		SNI:        "shadowstar.test",
+		CACert:     caPEM,
+		Transport:  "udp", // Explicitly test UDP transport!
 	}
 
 	cli, err := NewClient(profile, socksAddr, httpAddr)

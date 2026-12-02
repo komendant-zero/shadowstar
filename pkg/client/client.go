@@ -3,7 +3,7 @@ package client
 import (
 	"bufio"
 	"bytes"
-	"crypto/hmac"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -34,6 +34,7 @@ type ServerProfile struct {
 	Country       string   `json:"country,omitempty"`  // e.g. "NL", "DE", "US"
 	GroupID       string   `json:"group_id,omitempty"` // category / subscription group ID
 	SNIPool       []string `json:"sni_pool,omitempty"`
+	CACert        string   `json:"ca_cert,omitempty"` // Optional CA PEM path or inline PEM for cert verification
 	Fingerprint   string   `json:"fingerprint,omitempty"`
 	Transport     string   `json:"transport,omitempty"` // "tcp" (default), "udp", "auto"
 }
@@ -219,7 +220,6 @@ type Client struct {
 	socksAddr     string
 	httpAddr      string
 	masterKey     []byte
-	legacyKey     []byte
 	socksListener net.Listener
 	httpListener  net.Listener
 	session       *protocol.MuxSession
@@ -330,7 +330,7 @@ func NewClient(profile ServerProfile, socksAddr, httpAddr string) (*Client, erro
 		httpAddr = "127.0.0.1:10809"
 	}
 
-	primaryKey, legacyKey := protocol.NormalizeMasterKey(profile.MasterKey)
+	primaryKey, _ := protocol.NormalizeMasterKey(profile.MasterKey)
 
 	defRouter, _ := routing.NewEngine(routing.DefaultConfig())
 
@@ -339,7 +339,6 @@ func NewClient(profile ServerProfile, socksAddr, httpAddr string) (*Client, erro
 		socksAddr:    socksAddr,
 		httpAddr:     httpAddr,
 		masterKey:    primaryKey,
-		legacyKey:    legacyKey,
 		router:       defRouter,
 		logChan:      make(chan string, 100),
 		logs:         make([]string, 0, 100),
@@ -474,9 +473,8 @@ func (c *Client) UpdateProfile(p ServerProfile) {
 	sanitizeProfile(&p)
 	c.mu.Lock()
 	c.profile = p
-	primaryKey, legacyKey := protocol.NormalizeMasterKey(p.MasterKey)
+	primaryKey, _ := protocol.NormalizeMasterKey(p.MasterKey)
 	c.masterKey = primaryKey
-	c.legacyKey = legacyKey
 	if c.sniMgr != nil {
 		c.sniMgr.SetPool(p.SNIPool, p.SNI)
 	} else {
@@ -606,113 +604,58 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			continue
 		}
 
-		// Perform TLS 1.3 Mimicry Handshake (with key fallback & auto clock-drift tolerance)
-		var hsRes *protocol.HandshakeResult
-		var usedKey []byte
-		candidates := []int64{c.profile.TimeOffset, 170, 180, 0, 120, 240, -120}
-
-		keyOptions := [][]byte{c.masterKey}
-		if len(c.legacyKey) > 0 {
-			keyOptions = append(keyOptions, c.legacyKey)
+		// Perform verified TLS 1.3 handshake + application-level client auth
+		serverName := selectedSNI
+		if serverName == "" {
+			if host, _, splitErr := net.SplitHostPort(c.profile.ServerAddr); splitErr == nil {
+				serverName = host
+			}
+		}
+		rootCAs, caErr := protocol.BuildClientCertPool(c.profile.CACert)
+		if caErr != nil {
+			conn.Close()
+			return nil, fmt.Errorf("invalid ca_cert: %w", caErr)
 		}
 
+		var tlsConn *tls.Conn
+		candidates := []int64{c.profile.TimeOffset, 0, 120, -120}
 		var lastHandshakeErr error
-		for kIdx, tryKey := range keyOptions {
-			if hsRes != nil {
+		for idx, off := range candidates {
+			if idx > 0 && conn != nil {
+				conn.Close()
+				conn, usedTrans, err = c.dialTransport(c.profile.ServerAddr)
+				if err != nil {
+					lastHandshakeErr = fmt.Errorf("reconnect failed: %w", err)
+					break
+				}
+			}
+
+			tc, hErr := protocol.ClientTLSHandshakeAndAuth(conn, serverName, rootCAs, c.masterKey, off)
+			if hErr == nil && tc != nil {
+				tlsConn = tc
+				c.profile.TimeOffset = off
 				break
 			}
-			for idx, off := range candidates {
-				if hsRes != nil {
-					break
-				}
-				if (idx > 0 || kIdx > 0) && conn != nil {
-					conn.Close()
-					conn, usedTrans, err = c.dialTransport(c.profile.ServerAddr)
-					if err != nil {
-						lastHandshakeErr = fmt.Errorf("reconnect failed: %w", err)
-						break
-					}
-				}
-
-				res, hErr := protocol.PerformClientHandshake(conn, tryKey, selectedSNI, c.profile.EnableChunker, c.profile.PaddingLen, off)
-				if hErr == nil && res != nil {
-					hsRes = res
-					usedKey = tryKey
-					c.profile.TimeOffset = off
-					break
-				} else {
-					lastHandshakeErr = hErr
-				}
-			}
+			lastHandshakeErr = hErr
 		}
 
-		if hsRes == nil {
+		if tlsConn == nil {
 			if conn != nil {
 				conn.Close()
 			}
 			sniMgr.ReportFailure(selectedSNI, lastHandshakeErr)
-			lastErr = fmt.Errorf("handshake failed with SNI %s: %v", selectedSNI, lastHandshakeErr)
+			lastErr = fmt.Errorf("handshake failed with SNI %s: %v", serverName, lastHandshakeErr)
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 
-		// Derive Bidirectional Session Keys & Finished Keys bound to handshake transcript
-		clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(hsRes.SharedSecret, usedKey, hsRes.TranscriptHash)
-		if err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("derive keys failed: %w", err)
-			continue
-		}
-		clientFinishedKey, serverFinishedKey, err := protocol.DeriveFinishedKeys(hsRes.SharedSecret, usedKey, hsRes.TranscriptHash)
-		if err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("derive finished keys failed: %w", err)
-			continue
-		}
-
-		// Client writes with clientKey, reads with serverKey (TLS 1.3 ApplicationData encapsulation)
-		frameConn, err := protocol.NewSecureFrameConn(conn, clientKey, clientIV, serverKey, serverIV)
-		if err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("frameConn failed: %w", err)
-			continue
-		}
-		frameConn.EncapsulateTLS = true
-
-		// Verify server's transcript-bound Finished MAC and send client's Finished MAC
-		_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
-		_, fType, finPayload, err := frameConn.ReadFrame()
-		_ = conn.SetReadDeadline(time.Time{})
-		expectedServerFinished := protocol.ComputeFinishedMAC(serverFinishedKey, "shadowstar-server-finished", hsRes.TranscriptHash)
-		if err != nil || fType != protocol.FramePong || !hmac.Equal(finPayload, expectedServerFinished) {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, fmt.Errorf("server finished verification failed: %v", err))
-			lastErr = fmt.Errorf("server finished verification failed: %v", err)
-			continue
-		}
-		if _, err := conn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("client CCS write failed: %w", err)
-			continue
-		}
-		clientFinished := protocol.ComputeFinishedMAC(clientFinishedKey, "shadowstar-client-finished", hsRes.TranscriptHash)
-		if err := frameConn.WriteFrame(0, protocol.FramePong, clientFinished); err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("client finished write failed: %w", err)
-			continue
-		}
-
-		sess := protocol.NewMuxSession(frameConn, conn, true)
+		frameConn := protocol.NewFrameConn(tlsConn)
+		sess := protocol.NewMuxSession(frameConn, tlsConn, true)
 		c.session = sess
 		sniMgr.ReportSuccess(selectedSNI)
 		latencyMs := int(time.Since(start).Milliseconds())
 		c.latency.Store(int64(latencyMs))
-		c.Log(fmt.Sprintf("[Handshake-Success] Secure tunnel established via %s (SNI: %s)! Latency: %d ms", usedTrans, selectedSNI, latencyMs))
+		c.Log(fmt.Sprintf("[Handshake-Success] Verified TLS 1.3 tunnel established via %s (SNI: %s)! Latency: %d ms", usedTrans, serverName, latencyMs))
 
 		return sess, nil
 	}

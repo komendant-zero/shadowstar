@@ -28,7 +28,7 @@ const (
 
 // Frame represents a multiplexed, padded protocol packet
 type Frame struct {
-	StreamID byte
+	StreamID  byte
 	StreamNum uint32
 	Type      byte
 	Payload   []byte
@@ -163,8 +163,25 @@ func (s *SecureFrameConn) ReadFrame() (streamID uint32, frameType byte, payload 
 
 	if s.EncapsulateTLS {
 		tlsHdr := make([]byte, 5)
-		if _, err := io.ReadFull(s.conn, tlsHdr); err != nil {
-			return 0, 0, nil, err
+		for {
+			if _, err := io.ReadFull(s.conn, tlsHdr); err != nil {
+				return 0, 0, nil, err
+			}
+			// Skip TLS 1.3 Middlebox Compatibility ChangeCipherSpec records (0x14 0x03 0x03 0x00 0x01 0x01)
+			if tlsHdr[0] == 0x14 && tlsHdr[1] == 0x03 {
+				ccsLen := int(binary.BigEndian.Uint16(tlsHdr[3:5]))
+				if ccsLen > 0 && ccsLen <= 256 {
+					ccsBody := make([]byte, ccsLen)
+					if _, err := io.ReadFull(s.conn, ccsBody); err != nil {
+						return 0, 0, nil, err
+					}
+					continue
+				}
+			}
+			if tlsHdr[0] != TLSRecordApplicationData || tlsHdr[1] != 0x03 {
+				return 0, 0, nil, fmt.Errorf("invalid TLS record header: 0x%02x 0x%02x", tlsHdr[0], tlsHdr[1])
+			}
+			break
 		}
 	}
 

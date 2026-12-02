@@ -323,8 +323,8 @@ func (h *healthMonitorImpl) ProbeNode(p *ServerProfile) bool {
 	defer conn.Close()
 
 	primaryKey, _ := protocol.NormalizeMasterKey(p.MasterKey)
-	_, sp, hErr := protocol.PerformClientHandshake(conn, primaryKey, p.SNI, p.EnableChunker, p.PaddingLen, p.TimeOffset)
-	if hErr == nil && sp != nil {
+	res, hErr := protocol.PerformClientHandshake(conn, primaryKey, p.SNI, p.EnableChunker, p.PaddingLen, p.TimeOffset)
+	if hErr == nil && res != nil {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if !exists {

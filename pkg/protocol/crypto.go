@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -54,8 +55,36 @@ func HKDFExpand(prk, info []byte, outLen int) ([]byte, error) {
 
 // DeriveSessionKeys derives bidirectional encryption keys and base IV salts from shared secret and salt
 func DeriveSessionKeys(sharedSecret, salt []byte) (clientKey, serverKey, clientIV, serverIV []byte, err error) {
+	return DeriveSessionKeysWithTranscript(sharedSecret, salt, nil)
+}
+
+// ComputeTranscriptHash hashes the handshake parameters to bind derived session keys to the exact exchange.
+func ComputeTranscriptHash(sessionID, clientPub, clientMLKEMPub, serverKeyShare []byte) []byte {
+	h := sha256.New()
+	writeLenPrefixed := func(b []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeLenPrefixed(sessionID)
+	writeLenPrefixed(clientPub)
+	writeLenPrefixed(clientMLKEMPub)
+	writeLenPrefixed(serverKeyShare)
+	return h.Sum(nil)
+}
+
+// DeriveSessionKeysWithTranscript derives bidirectional encryption keys and base IV salts
+// bound to the handshake transcript hash.
+func DeriveSessionKeysWithTranscript(sharedSecret, salt, transcriptHash []byte) (clientKey, serverKey, clientIV, serverIV []byte, err error) {
 	prk := HKDFExtract(salt, sharedSecret)
-	keyMaterial, err := HKDFExpand(prk, []byte("shadowstar-session-v1"), (KeySize+NonceSize)*2)
+	info := []byte("shadowstar-session-v1")
+	if len(transcriptHash) > 0 {
+		info = make([]byte, 0, len("shadowstar-session-v2")+len(transcriptHash))
+		info = append(info, "shadowstar-session-v2"...)
+		info = append(info, transcriptHash...)
+	}
+	keyMaterial, err := HKDFExpand(prk, info, (KeySize+NonceSize)*2)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}

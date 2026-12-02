@@ -3,6 +3,9 @@ package protocol
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/hmac"
+	"crypto/mlkem"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -43,8 +46,12 @@ const (
 	GroupX25519Kyber768 = 0x6399 // X25519Kyber768Draft00
 	GroupX25519MLKEM768 = 0x11ec // X25519MLKEM768
 
-	Kyber768PubKeyLen      = 1184
-	Kyber768HybridShareLen = 1216 // 1184 + 32
+	Kyber768PubKeyLen            = 1184
+	Kyber768HybridShareLen       = 1216 // 1184 + 32
+	MLKEM768PubKeyLen            = mlkem.EncapsulationKeySize768
+	MLKEM768CiphertextLen        = mlkem.CiphertextSize768
+	MLKEM768HybridClientShareLen = MLKEM768PubKeyLen + 32     // 1216
+	MLKEM768HybridServerShareLen = MLKEM768CiphertextLen + 32 // 1120
 
 	AuthTagLen = 16
 	AuthWindow = 900 // seconds validity window for handshake replay defense (15 minutes)
@@ -70,8 +77,8 @@ func IsGREASE(val uint16) bool {
 
 // HandshakeAuth holds authentication payload embedded in TLS SessionID
 type HandshakeAuth struct {
-	Timestamp uint64 // 8 bytes
-	Salt      uint64 // 8 bytes
+	Timestamp uint64   // 8 bytes
+	Salt      uint64   // 8 bytes
 	Tag       [16]byte // 16 bytes HMAC
 }
 
@@ -183,11 +190,23 @@ func VerifyAuthSessionIDInternal(sessionID, masterKey, clientPub []byte, sni str
 	return true
 }
 
-// BuildClientHello constructs a Chrome (120-133) JA3/JA4 fingerprint-compliant TLS 1.3 ClientHello packet
+// BuildClientHello constructs a Chrome JA3/JA4 fingerprint-compliant TLS 1.3 ClientHello packet.
 func BuildClientHello(sni string, masterKey []byte, clientPub []byte, paddingLen int, timeOffsetSec int64) ([]byte, error) {
+	pkt, _, err := buildClientHelloWithSessionID(sni, masterKey, clientPub, nil, paddingLen, timeOffsetSec)
+	return pkt, err
+}
+
+// BuildClientHelloWithPQ constructs a TLS 1.3 ClientHello packet carrying a real X25519MLKEM768
+// hybrid key share alongside a classic X25519 fallback share.
+func BuildClientHelloWithPQ(sni string, masterKey []byte, clientPub []byte, clientMLKEMPub []byte, paddingLen int, timeOffsetSec int64) ([]byte, error) {
+	pkt, _, err := buildClientHelloWithSessionID(sni, masterKey, clientPub, clientMLKEMPub, paddingLen, timeOffsetSec)
+	return pkt, err
+}
+
+func buildClientHelloWithSessionID(sni string, masterKey []byte, clientPub []byte, clientMLKEMPub []byte, paddingLen int, timeOffsetSec int64) ([]byte, []byte, error) {
 	sessionID, err := BuildAuthSessionID(masterKey, clientPub, sni, timeOffsetSec)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var extensions bytes.Buffer
@@ -211,12 +230,12 @@ func BuildClientHello(sni string, masterKey []byte, clientPub []byte, paddingLen
 	// 4. Renegotiation Info (RFC 5746)
 	writeExtension(&extensions, ExtRenegotiationInfo, []byte{0x00})
 
-	// 5. Supported Groups (RFC 8422 & RFC 8701: GREASE, X25519Kyber768, X25519, secp256r1, secp384r1)
+	// 5. Supported Groups (RFC 8422 & RFC 8701: GREASE, X25519MLKEM768, X25519, secp256r1, secp384r1)
 	greaseGroup := RandomGREASE()
 	groupsData := make([]byte, 2+2*5)
 	binary.BigEndian.PutUint16(groupsData[0:2], uint16(2*5))
 	binary.BigEndian.PutUint16(groupsData[2:4], greaseGroup)
-	binary.BigEndian.PutUint16(groupsData[4:6], GroupX25519Kyber768)
+	binary.BigEndian.PutUint16(groupsData[4:6], GroupX25519MLKEM768)
 	binary.BigEndian.PutUint16(groupsData[6:8], GroupX25519)
 	binary.BigEndian.PutUint16(groupsData[8:10], GroupSecp256r1)
 	binary.BigEndian.PutUint16(groupsData[10:12], GroupSecp384r1)
@@ -256,29 +275,36 @@ func BuildClientHello(sni string, masterKey []byte, clientPub []byte, paddingLen
 	// 11. Signed Certificate Timestamps (SCT - RFC 6962)
 	writeExtension(&extensions, ExtSCT, nil)
 
-	// 12. Key Share (Realistic Chrome JA3/JA4 list: X25519Kyber768 hybrid share + classic X25519 share)
-	// Share 1: Post-Quantum Hybrid (group: GroupX25519Kyber768, len: 1216, data: 1184B Kyber + 32B X25519) -> 2 + 2 + 1216 = 1220 bytes
-	// Share 2: Classic X25519 (group: GroupX25519, len: 32, data: clientPub) -> 2 + 2 + 32 = 36 bytes
-	totalSharesLen := 1220 + 36
-	keyShareData := make([]byte, 2+totalSharesLen)
-	binary.BigEndian.PutUint16(keyShareData[0:2], uint16(totalSharesLen))
-	off := 2
+	// 12. Key Share (X25519MLKEM768 hybrid share if provided + classic X25519 share)
+	var keyShareData []byte
+	classicShareLen := 2 + 2 + len(clientPub)
+	if len(clientMLKEMPub) == MLKEM768PubKeyLen {
+		hybridShareLen := 2 + 2 + MLKEM768HybridClientShareLen
+		totalSharesLen := hybridShareLen + classicShareLen
+		keyShareData = make([]byte, 2+totalSharesLen)
+		binary.BigEndian.PutUint16(keyShareData[0:2], uint16(totalSharesLen))
+		off := 2
 
-	// Share 1: Kyber768 Hybrid
-	binary.BigEndian.PutUint16(keyShareData[off:off+2], GroupX25519Kyber768)
-	binary.BigEndian.PutUint16(keyShareData[off+2:off+4], Kyber768HybridShareLen)
-	off += 4
-	kyberPart := RandomBytes(Kyber768PubKeyLen)
-	copy(keyShareData[off:off+Kyber768PubKeyLen], kyberPart)
-	copy(keyShareData[off+Kyber768PubKeyLen:off+Kyber768HybridShareLen], clientPub)
-	off += Kyber768HybridShareLen
+		// Share 1: Post-Quantum Hybrid X25519MLKEM768 (1184B ML-KEM-768 EK + 32B X25519)
+		binary.BigEndian.PutUint16(keyShareData[off:off+2], GroupX25519MLKEM768)
+		binary.BigEndian.PutUint16(keyShareData[off+2:off+4], MLKEM768HybridClientShareLen)
+		off += 4
+		copy(keyShareData[off:off+MLKEM768PubKeyLen], clientMLKEMPub)
+		copy(keyShareData[off+MLKEM768PubKeyLen:off+MLKEM768HybridClientShareLen], clientPub)
+		off += MLKEM768HybridClientShareLen
 
-	// Share 2: Classic X25519
-	binary.BigEndian.PutUint16(keyShareData[off:off+2], GroupX25519)
-	binary.BigEndian.PutUint16(keyShareData[off+2:off+4], uint16(len(clientPub)))
-	off += 4
-	copy(keyShareData[off:off+len(clientPub)], clientPub)
-	off += len(clientPub)
+		// Share 2: Classic X25519
+		binary.BigEndian.PutUint16(keyShareData[off:off+2], GroupX25519)
+		binary.BigEndian.PutUint16(keyShareData[off+2:off+4], uint16(len(clientPub)))
+		off += 4
+		copy(keyShareData[off:off+len(clientPub)], clientPub)
+	} else {
+		keyShareData = make([]byte, 2+classicShareLen)
+		binary.BigEndian.PutUint16(keyShareData[0:2], uint16(classicShareLen))
+		binary.BigEndian.PutUint16(keyShareData[2:4], GroupX25519)
+		binary.BigEndian.PutUint16(keyShareData[4:6], uint16(len(clientPub)))
+		copy(keyShareData[6:], clientPub)
+	}
 
 	writeExtension(&extensions, ExtKeyShare, keyShareData)
 
@@ -369,17 +395,60 @@ func BuildClientHello(sni string, masterKey []byte, clientPub []byte, paddingLen
 	binary.Write(&record, binary.BigEndian, uint16(len(clientHelloBytes)))
 	record.Write(clientHelloBytes)
 
-	return record.Bytes(), nil
+	return record.Bytes(), sessionID, nil
 }
 
-// BuildServerHello constructs a standard TLS 1.3 ServerHello packet carrying server's X25519 public key
-// along with the RFC 8446 Appendix D.4 Middlebox Compatibility ChangeCipherSpec record.
+// computeServerAuthTag binds the server's ephemeral key share and nonce to masterKey and client's handshake parameters.
+func computeServerAuthTag(masterKey, serverNonce, sessionID, clientPub, clientMLKEMPub, serverKeyShare []byte) []byte {
+	h := hmac.New(sha256.New, masterKey)
+	h.Write([]byte("shadowstar-server-auth-v1"))
+	writeLP := func(b []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeLP(serverNonce)
+	writeLP(sessionID)
+	writeLP(clientPub)
+	writeLP(clientMLKEMPub)
+	writeLP(serverKeyShare)
+	return h.Sum(nil)[:AuthTagLen]
+}
+
+// BuildServerHello constructs a legacy unauthenticated ServerHello packet carrying server's X25519 public key.
+// Prefer BuildAuthenticatedServerHello for all protocol connections.
 func BuildServerHello(serverPub []byte, sessionID []byte) []byte {
+	return buildServerHelloInternal(RandomBytes(32), GroupX25519, serverPub, sessionID)
+}
+
+// BuildAuthenticatedServerHello constructs a TLS 1.3 ServerHello packet with an HMAC-authenticated
+// ServerRandom binding the server's key share (X25519MLKEM768 or X25519) to masterKey and the client's hello.
+func BuildAuthenticatedServerHello(masterKey, serverPub, serverMLKEMCiphertext, sessionID, clientPub, clientMLKEMPub []byte) []byte {
+	group := uint16(GroupX25519)
+	serverKeyShare := serverPub
+	if len(serverMLKEMCiphertext) == MLKEM768CiphertextLen {
+		group = GroupX25519MLKEM768
+		serverKeyShare = make([]byte, MLKEM768HybridServerShareLen)
+		copy(serverKeyShare[:MLKEM768CiphertextLen], serverMLKEMCiphertext)
+		copy(serverKeyShare[MLKEM768CiphertextLen:], serverPub)
+	}
+
+	serverNonce := RandomBytes(16)
+	authTag := computeServerAuthTag(masterKey, serverNonce, sessionID, clientPub, clientMLKEMPub, serverKeyShare)
+	serverRandom := make([]byte, 32)
+	copy(serverRandom[:16], serverNonce)
+	copy(serverRandom[16:], authTag)
+
+	return buildServerHelloInternal(serverRandom, group, serverKeyShare, sessionID)
+}
+
+func buildServerHelloInternal(serverRandom []byte, keyShareGroup uint16, serverKeyShare []byte, sessionID []byte) []byte {
 	var body bytes.Buffer
 	// Server Version 0x0303
 	body.Write([]byte{0x03, 0x03})
 	// Server Random (32 bytes)
-	body.Write(RandomBytes(32))
+	body.Write(serverRandom)
 	// Echo Session ID
 	body.WriteByte(byte(len(sessionID)))
 	body.Write(sessionID)
@@ -392,10 +461,10 @@ func BuildServerHello(serverPub []byte, sessionID []byte) []byte {
 	var ext bytes.Buffer
 	writeExtension(&ext, ExtSupportedVersions, []byte{0x03, 0x04})
 
-	keyShareData := make([]byte, 4+len(serverPub))
-	binary.BigEndian.PutUint16(keyShareData[0:2], GroupX25519)
-	binary.BigEndian.PutUint16(keyShareData[2:4], uint16(len(serverPub)))
-	copy(keyShareData[4:], serverPub)
+	keyShareData := make([]byte, 4+len(serverKeyShare))
+	binary.BigEndian.PutUint16(keyShareData[0:2], keyShareGroup)
+	binary.BigEndian.PutUint16(keyShareData[2:4], uint16(len(serverKeyShare)))
+	copy(keyShareData[4:], serverKeyShare)
 	writeExtension(&ext, ExtKeyShare, keyShareData)
 
 	extBytes := ext.Bytes()
@@ -429,10 +498,12 @@ func writeExtension(buf *bytes.Buffer, extType uint16, data []byte) {
 
 // ParsedClientHello holds extracted handshake data
 type ParsedClientHello struct {
-	SessionID []byte
-	SNI       string
-	ClientPub []byte
-	RawData   []byte
+	SessionID      []byte
+	SNI            string
+	ClientPub      []byte
+	ClientMLKEMPub []byte
+	KeyShareGroup  uint16
+	RawData        []byte
 }
 
 // ParseClientHello parses a TLS 1.3 ClientHello packet and extracts SessionID, SNI, and KeyShare
@@ -536,13 +607,21 @@ func ParseClientHello(raw []byte) (*ParsedClientHello, error) {
 					keyLen := int(binary.BigEndian.Uint16(shares[shareOff+2 : shareOff+4]))
 					shareOff += 4
 					if shareOff+keyLen <= len(shares) {
-						if group == GroupX25519 && keyLen == 32 {
-							parsed.ClientPub = shares[shareOff : shareOff+keyLen]
+						if group == GroupX25519MLKEM768 && keyLen == MLKEM768HybridClientShareLen {
+							parsed.ClientMLKEMPub = shares[shareOff : shareOff+MLKEM768PubKeyLen]
+							parsed.ClientPub = shares[shareOff+MLKEM768PubKeyLen : shareOff+keyLen]
+							parsed.KeyShareGroup = GroupX25519MLKEM768
 							break
-						} else if (group == GroupX25519Kyber768 || group == GroupX25519MLKEM768) && keyLen == Kyber768HybridShareLen {
+						} else if group == GroupX25519 && keyLen == 32 {
 							if parsed.ClientPub == nil {
-								// Extract trailing 32 bytes X25519 public key from the 1216B hybrid share
+								parsed.ClientPub = shares[shareOff : shareOff+keyLen]
+								parsed.KeyShareGroup = GroupX25519
+							}
+						} else if group == GroupX25519Kyber768 && keyLen == Kyber768HybridShareLen {
+							if parsed.ClientPub == nil {
+								// Extract trailing 32 bytes X25519 public key from legacy hybrid share
 								parsed.ClientPub = shares[shareOff+Kyber768PubKeyLen : shareOff+keyLen]
+								parsed.KeyShareGroup = GroupX25519
 							}
 						}
 					}
@@ -555,8 +634,18 @@ func ParseClientHello(raw []byte) (*ParsedClientHello, error) {
 	return parsed, nil
 }
 
-// ParseServerHello extracts Server's ephemeral public key from a ServerHello packet
-func ParseServerHello(raw []byte) ([]byte, error) {
+// ParsedServerHello holds extracted ServerHello fields.
+type ParsedServerHello struct {
+	ServerRandom          []byte
+	SessionID             []byte
+	KeyShareGroup         uint16
+	ServerPub             []byte
+	ServerMLKEMCiphertext []byte
+	ServerKeyShare        []byte
+}
+
+// ParseServerHelloRaw parses a ServerHello TLS record without authenticating it.
+func ParseServerHelloRaw(raw []byte) (*ParsedServerHello, error) {
 	if len(raw) < 5 || raw[0] != TLSRecordHandshake {
 		return nil, errors.New("invalid TLS record for ServerHello")
 	}
@@ -571,13 +660,20 @@ func ParseServerHello(raw []byte) ([]byte, error) {
 	}
 
 	body := payload[4:]
-	// Skip ServerVersion(2) + Random(32)
-	offset := 34
-	if len(body) < offset+1 {
+	// ServerVersion(2) + Random(32)
+	if len(body) < 35 {
 		return nil, errors.New("truncated ServerHello")
 	}
+	serverRandom := body[2:34]
+	offset := 34
+
 	sessionIDLen := int(body[offset])
-	offset += 1 + sessionIDLen + 2 + 1 // sessionID + cipher(2) + compression(1)
+	offset++
+	if len(body) < offset+sessionIDLen+3 {
+		return nil, errors.New("truncated ServerHello sessionID")
+	}
+	sessionID := body[offset : offset+sessionIDLen]
+	offset += sessionIDLen + 2 + 1 // sessionID + cipher(2) + compression(1)
 
 	if len(body) < offset+2 {
 		return nil, errors.New("missing ServerHello extensions")
@@ -604,24 +700,90 @@ func ParseServerHello(raw []byte) ([]byte, error) {
 		if extType == ExtKeyShare && len(data) >= 4 {
 			group := binary.BigEndian.Uint16(data[0:2])
 			keyLen := int(binary.BigEndian.Uint16(data[2:4]))
-			if group == GroupX25519 && len(data) >= 4+keyLen && keyLen == 32 {
-				return data[4 : 4+keyLen], nil
+			if len(data) < 4+keyLen {
+				continue
+			}
+			share := data[4 : 4+keyLen]
+			if group == GroupX25519 && keyLen == 32 {
+				return &ParsedServerHello{
+					ServerRandom:   serverRandom,
+					SessionID:      sessionID,
+					KeyShareGroup:  group,
+					ServerPub:      share,
+					ServerKeyShare: share,
+				}, nil
+			}
+			if group == GroupX25519MLKEM768 && keyLen == MLKEM768HybridServerShareLen {
+				return &ParsedServerHello{
+					ServerRandom:          serverRandom,
+					SessionID:             sessionID,
+					KeyShareGroup:         group,
+					ServerMLKEMCiphertext: share[:MLKEM768CiphertextLen],
+					ServerPub:             share[MLKEM768CiphertextLen:],
+					ServerKeyShare:        share,
+				}, nil
 			}
 		}
 	}
-	return nil, errors.New("no X25519 key share found in ServerHello")
+	return nil, errors.New("no valid key share found in ServerHello")
 }
 
-// PerformClientHandshake initiates the ShadowStar handshake over a net.Conn
-func PerformClientHandshake(conn net.Conn, masterKey []byte, sni string, enableChunker bool, paddingLen int, timeOffsetSec int64) (*ecdh.PrivateKey, []byte, error) {
+// ParseServerHello extracts Server's ephemeral X25519 public key from a ServerHello packet.
+func ParseServerHello(raw []byte) ([]byte, error) {
+	parsed, err := ParseServerHelloRaw(raw)
+	if err != nil {
+		return nil, err
+	}
+	return parsed.ServerPub, nil
+}
+
+// ParseAndVerifyServerHello parses a ServerHello and verifies the server's HMAC-SHA256 authentication tag
+// in ServerRandom as well as the echoed SessionID.
+func ParseAndVerifyServerHello(raw, masterKey, expectedSessionID, clientPub, clientMLKEMPub []byte) (*ParsedServerHello, error) {
+	parsed, err := ParseServerHelloRaw(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !hmac.Equal(parsed.SessionID, expectedSessionID) {
+		return nil, errors.New("server hello session ID mismatch")
+	}
+	expectedTag := computeServerAuthTag(masterKey, parsed.ServerRandom[:16], expectedSessionID, clientPub, clientMLKEMPub, parsed.ServerKeyShare)
+	if !hmac.Equal(parsed.ServerRandom[16:32], expectedTag) {
+		return nil, errors.New("server authentication failed: invalid ServerHello MAC")
+	}
+	return parsed, nil
+}
+
+// HandshakeResult contains the authenticated handshake keys and transcript hash.
+type HandshakeResult struct {
+	ClientPriv     *ecdh.PrivateKey
+	ClientPub      []byte
+	ClientMLKEMPub []byte
+	ServerPub      []byte
+	ServerKeyShare []byte
+	SessionID      []byte
+	SharedSecret   []byte
+	TranscriptHash []byte
+	UsedMLKEM      bool
+}
+
+// PerformClientHandshake initiates the ShadowStar handshake over a net.Conn,
+// using X25519MLKEM768 hybrid key exchange and verifying server authenticity.
+func PerformClientHandshake(conn net.Conn, masterKey []byte, sni string, enableChunker bool, paddingLen int, timeOffsetSec int64) (*HandshakeResult, error) {
 	clientPriv, clientPub, err := GenerateX25519KeyPair()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to generate client keypair: %w", err)
+		return nil, fmt.Errorf("failed to generate client keypair: %w", err)
 	}
 
-	clientHello, err := BuildClientHello(sni, masterKey, clientPub, paddingLen, timeOffsetSec)
+	mlkemDK, err := mlkem.GenerateKey768()
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to build ClientHello: %w", err)
+		return nil, fmt.Errorf("failed to generate ML-KEM-768 keypair: %w", err)
+	}
+	clientMLKEMPub := mlkemDK.EncapsulationKey().Bytes()
+
+	clientHello, sessionID, err := buildClientHelloWithSessionID(sni, masterKey, clientPub, clientMLKEMPub, paddingLen, timeOffsetSec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build ClientHello: %w", err)
 	}
 
 	// If TCP Chunker is enabled, fragment ClientHello to evade DPI SNI inspection
@@ -632,53 +794,73 @@ func PerformClientHandshake(conn net.Conn, masterKey []byte, sni string, enableC
 		chunk1 := clientHello[:24]
 		chunk2 := clientHello[24:]
 		if _, err := conn.Write(chunk1); err != nil {
-			return nil, nil, fmt.Errorf("chunk1 write failed: %w", err)
+			return nil, fmt.Errorf("chunk1 write failed: %w", err)
 		}
 		time.Sleep(2 * time.Millisecond) // micro-delay to ensure separate TCP segment
 		if _, err := conn.Write(chunk2); err != nil {
-			return nil, nil, fmt.Errorf("chunk2 write failed: %w", err)
+			return nil, fmt.Errorf("chunk2 write failed: %w", err)
 		}
 	} else {
 		if _, err := conn.Write(clientHello); err != nil {
-			return nil, nil, fmt.Errorf("client hello write failed: %w", err)
+			return nil, fmt.Errorf("client hello write failed: %w", err)
 		}
 	}
 
-	// Read ServerHello
-	buf := make([]byte, 4096)
+	// Read exact ServerHello TLS record so pipelined ChangeCipherSpec/ApplicationData bytes remain in stream.
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	n, err := io.ReadAtLeast(conn, buf, 5)
-	if err != nil {
-		return nil, nil, fmt.Errorf("server hello read failed: %w", err)
+	var tlsHdr [5]byte
+	if _, err := io.ReadFull(conn, tlsHdr[:]); err != nil {
+		return nil, fmt.Errorf("server hello header read failed: %w", err)
+	}
+	if tlsHdr[0] != TLSRecordHandshake {
+		return nil, fmt.Errorf("unexpected TLS record type 0x%02x (expected ServerHello)", tlsHdr[0])
+	}
+	recordLen := int(binary.BigEndian.Uint16(tlsHdr[3:5]))
+	if recordLen < 4 || recordLen > 16384 {
+		return nil, fmt.Errorf("invalid ServerHello record length: %d", recordLen)
 	}
 
-	recordLen := int(binary.BigEndian.Uint16(buf[3:5]))
-	for n < 5+recordLen {
-		m, err := conn.Read(buf[n:])
-		if err != nil {
-			return nil, nil, fmt.Errorf("reading full ServerHello failed: %w", err)
-		}
-		n += m
+	rawRecord := make([]byte, 5+recordLen)
+	copy(rawRecord[:5], tlsHdr[:])
+	if _, err := io.ReadFull(conn, rawRecord[5:]); err != nil {
+		return nil, fmt.Errorf("reading full ServerHello failed: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	serverPub, err := ParseServerHello(buf[:5+recordLen])
+	parsedSH, err := ParseAndVerifyServerHello(rawRecord, masterKey, sessionID, clientPub, clientMLKEMPub)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid ServerHello: %w", err)
+		return nil, fmt.Errorf("invalid ServerHello: %w", err)
 	}
 
-	// Consume RFC 8446 Appendix D.4 Middlebox Compatibility ChangeCipherSpec if received
-	rem := buf[5+recordLen : n]
-	if len(rem) > 0 && rem[0] == 0x14 {
-		for len(rem) < 6 {
-			var b [6]byte
-			k, rErr := conn.Read(b[:6-len(rem)])
-			if rErr != nil {
-				break
-			}
-			rem = append(rem, b[:k]...)
+	x25519Shared, err := ComputeECDH(clientPriv, parsedSH.ServerPub)
+	if err != nil {
+		return nil, fmt.Errorf("ecdh failed: %w", err)
+	}
+
+	sharedSecret := x25519Shared
+	usedMLKEM := false
+	if len(parsedSH.ServerMLKEMCiphertext) == MLKEM768CiphertextLen {
+		mlkemShared, err := mlkemDK.Decapsulate(parsedSH.ServerMLKEMCiphertext)
+		if err != nil {
+			return nil, fmt.Errorf("mlkem decapsulate failed: %w", err)
 		}
+		sharedSecret = make([]byte, len(mlkemShared)+len(x25519Shared))
+		copy(sharedSecret, mlkemShared)
+		copy(sharedSecret[len(mlkemShared):], x25519Shared)
+		usedMLKEM = true
 	}
 
-	return clientPriv, serverPub, nil
+	transcriptHash := ComputeTranscriptHash(sessionID, clientPub, clientMLKEMPub, parsedSH.ServerKeyShare)
+
+	return &HandshakeResult{
+		ClientPriv:     clientPriv,
+		ClientPub:      clientPub,
+		ClientMLKEMPub: clientMLKEMPub,
+		ServerPub:      parsedSH.ServerPub,
+		ServerKeyShare: parsedSH.ServerKeyShare,
+		SessionID:      sessionID,
+		SharedSecret:   sharedSecret,
+		TranscriptHash: transcriptHash,
+		UsedMLKEM:      usedMLKEM,
+	}, nil
 }

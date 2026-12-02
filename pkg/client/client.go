@@ -3,7 +3,6 @@ package client
 import (
 	"bufio"
 	"bytes"
-	"crypto/ecdh"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -24,14 +23,14 @@ import (
 type ServerProfile struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
-	ServerAddr    string   `json:"server_addr"`    // e.g. "1.2.3.4:443"
-	MasterKey     string   `json:"master_key"`     // secret
-	SNI           string   `json:"sni"`            // e.g. "www.microsoft.com"
-	EnableChunker bool     `json:"enable_chunker"` // TCP fragmentation
-	PaddingLen    int      `json:"padding_len"`    // Dynamic padding (16-256)
-	Ping          int      `json:"ping"`           // ms latency
-	TimeOffset    int64    `json:"time_offset"`    // clock drift correction in seconds
-	Country       string   `json:"country,omitempty"` // e.g. "NL", "DE", "US"
+	ServerAddr    string   `json:"server_addr"`        // e.g. "1.2.3.4:443"
+	MasterKey     string   `json:"master_key"`         // secret
+	SNI           string   `json:"sni"`                // e.g. "www.microsoft.com"
+	EnableChunker bool     `json:"enable_chunker"`     // TCP fragmentation
+	PaddingLen    int      `json:"padding_len"`        // Dynamic padding (16-256)
+	Ping          int      `json:"ping"`               // ms latency
+	TimeOffset    int64    `json:"time_offset"`        // clock drift correction in seconds
+	Country       string   `json:"country,omitempty"`  // e.g. "NL", "DE", "US"
 	GroupID       string   `json:"group_id,omitempty"` // category / subscription group ID
 	SNIPool       []string `json:"sni_pool,omitempty"`
 	Fingerprint   string   `json:"fingerprint,omitempty"`
@@ -607,8 +606,7 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 		}
 
 		// Perform TLS 1.3 Mimicry Handshake (with key fallback & auto clock-drift tolerance)
-		var clientPriv *ecdh.PrivateKey
-		var serverPub []byte
+		var hsRes *protocol.HandshakeResult
 		var usedKey []byte
 		candidates := []int64{c.profile.TimeOffset, 170, 180, 0, 120, 240, -120}
 
@@ -619,11 +617,11 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 
 		var lastHandshakeErr error
 		for kIdx, tryKey := range keyOptions {
-			if clientPriv != nil {
+			if hsRes != nil {
 				break
 			}
 			for idx, off := range candidates {
-				if clientPriv != nil {
+				if hsRes != nil {
 					break
 				}
 				if (idx > 0 || kIdx > 0) && conn != nil {
@@ -635,10 +633,9 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 					}
 				}
 
-				cp, sp, hErr := protocol.PerformClientHandshake(conn, tryKey, selectedSNI, c.profile.EnableChunker, c.profile.PaddingLen, off)
-				if hErr == nil && sp != nil {
-					clientPriv = cp
-					serverPub = sp
+				res, hErr := protocol.PerformClientHandshake(conn, tryKey, selectedSNI, c.profile.EnableChunker, c.profile.PaddingLen, off)
+				if hErr == nil && res != nil {
+					hsRes = res
 					usedKey = tryKey
 					c.profile.TimeOffset = off
 					break
@@ -648,7 +645,7 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			}
 		}
 
-		if clientPriv == nil || serverPub == nil {
+		if hsRes == nil {
 			if conn != nil {
 				conn.Close()
 			}
@@ -658,17 +655,8 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			continue
 		}
 
-		// Compute ECDH shared secret
-		sharedSecret, err := protocol.ComputeECDH(clientPriv, serverPub)
-		if err != nil {
-			conn.Close()
-			sniMgr.ReportFailure(selectedSNI, err)
-			lastErr = fmt.Errorf("ecdh failed: %w", err)
-			continue
-		}
-
-		// Derive Bidirectional Session Keys using the successfully authenticated key
-		clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeys(sharedSecret, usedKey)
+		// Derive Bidirectional Session Keys bound to handshake transcript
+		clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(hsRes.SharedSecret, usedKey, hsRes.TranscriptHash)
 		if err != nil {
 			conn.Close()
 			sniMgr.ReportFailure(selectedSNI, err)
@@ -676,12 +664,36 @@ func (c *Client) getSession() (*protocol.MuxSession, error) {
 			continue
 		}
 
-		// Client writes with clientKey, reads with serverKey
+		// Client writes with clientKey, reads with serverKey (TLS 1.3 ApplicationData encapsulation)
 		frameConn, err := protocol.NewSecureFrameConn(conn, clientKey, clientIV, serverKey, serverIV)
 		if err != nil {
 			conn.Close()
 			sniMgr.ReportFailure(selectedSNI, err)
 			lastErr = fmt.Errorf("frameConn failed: %w", err)
+			continue
+		}
+		frameConn.EncapsulateTLS = true
+
+		// Verify server's encrypted key-confirmation record and send client's Finished record
+		_ = conn.SetReadDeadline(time.Now().Add(7 * time.Second))
+		_, fType, _, err := frameConn.ReadFrame()
+		_ = conn.SetReadDeadline(time.Time{})
+		if err != nil || fType != protocol.FramePong {
+			conn.Close()
+			sniMgr.ReportFailure(selectedSNI, fmt.Errorf("server key confirmation failed: %v", err))
+			lastErr = fmt.Errorf("server key confirmation failed: %v", err)
+			continue
+		}
+		if _, err := conn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
+			conn.Close()
+			sniMgr.ReportFailure(selectedSNI, err)
+			lastErr = fmt.Errorf("client CCS write failed: %w", err)
+			continue
+		}
+		if err := frameConn.WriteFrame(0, protocol.FramePong, protocol.RandomBytes(64)); err != nil {
+			conn.Close()
+			sniMgr.ReportFailure(selectedSNI, err)
+			lastErr = fmt.Errorf("client key confirmation failed: %w", err)
 			continue
 		}
 

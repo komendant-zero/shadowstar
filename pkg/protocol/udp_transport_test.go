@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"io"
@@ -209,19 +210,35 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 			return
 		}
 
-		sharedSecret, err := ComputeECDH(serverPriv, parsed.ClientPub)
+		x25519Shared, err := ComputeECDH(serverPriv, parsed.ClientPub)
 		if err != nil {
 			t.Errorf("ComputeECDH error: %v", err)
 			return
 		}
 
-		clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeys(sharedSecret, masterKey)
+		sharedSecret := x25519Shared
+		var mlkemCT []byte
+		serverKeyShare := serverPub
+		if len(parsed.ClientMLKEMPub) == MLKEM768PubKeyLen {
+			ek, err := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
+			if err != nil {
+				t.Errorf("NewEncapsulationKey768 error: %v", err)
+				return
+			}
+			var mlkemShared []byte
+			mlkemShared, mlkemCT = ek.Encapsulate()
+			sharedSecret = append(mlkemShared, x25519Shared...)
+			serverKeyShare = append(mlkemCT, serverPub...)
+		}
+
+		transcriptHash := ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
+		clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeysWithTranscript(sharedSecret, masterKey, transcriptHash)
 		if err != nil {
-			t.Errorf("DeriveSessionKeys error: %v", err)
+			t.Errorf("DeriveSessionKeysWithTranscript error: %v", err)
 			return
 		}
 
-		serverHello := BuildServerHello(serverPub, parsed.SessionID)
+		serverHello := BuildAuthenticatedServerHello(masterKey, serverPub, mlkemCT, parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub)
 		if _, err := conn.Write(serverHello); err != nil {
 			t.Errorf("conn.Write serverHello error: %v", err)
 			return
@@ -267,19 +284,14 @@ func TestUDPTransport_ShadowStarProtocolHandshakeAndMux(t *testing.T) {
 	}
 	defer clientConn.Close()
 
-	clientPriv, serverPub, err := PerformClientHandshake(clientConn, masterKey, sni, false, 0, 0)
+	hsRes, err := PerformClientHandshake(clientConn, masterKey, sni, false, 0, 0)
 	if err != nil {
 		t.Fatalf("PerformClientHandshake failed: %v", err)
 	}
 
-	sharedSecret, err := ComputeECDH(clientPriv, serverPub)
+	clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeysWithTranscript(hsRes.SharedSecret, masterKey, hsRes.TranscriptHash)
 	if err != nil {
-		t.Fatalf("ComputeECDH failed: %v", err)
-	}
-
-	clientKey, serverKey, clientIV, serverIV, err := DeriveSessionKeys(sharedSecret, masterKey)
-	if err != nil {
-		t.Fatalf("DeriveSessionKeys failed: %v", err)
+		t.Fatalf("DeriveSessionKeysWithTranscript failed: %v", err)
 	}
 
 	frameConn, err := NewSecureFrameConn(clientConn, clientKey, clientIV, serverKey, serverIV)

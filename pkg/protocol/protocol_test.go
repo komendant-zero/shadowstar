@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/mlkem"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 )
@@ -449,5 +451,167 @@ func TestTCPChunkerEvation(t *testing.T) {
 	}
 	if !bytes.Equal(parsed.ClientPub, pub) {
 		t.Errorf("Parsed ClientPub mismatch after chunk reassembly")
+	}
+}
+
+func TestAuthenticatedHybridPQHandshake(t *testing.T) {
+	masterKey := []byte("01234567890123456789012345678901")
+	sni := "www.microsoft.com"
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		var hdr [5]byte
+		if _, err := io.ReadFull(serverConn, hdr[:]); err != nil {
+			serverErr <- err
+			return
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		body := make([]byte, recLen)
+		if _, err := io.ReadFull(serverConn, body); err != nil {
+			serverErr <- err
+			return
+		}
+		parsed, err := ParseClientHello(append(hdr[:], body...))
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if !VerifyAuthSessionID(parsed.SessionID, masterKey, parsed.ClientPub, parsed.SNI) {
+			serverErr <- fmt.Errorf("client auth failed")
+			return
+		}
+		if len(parsed.ClientMLKEMPub) != MLKEM768PubKeyLen {
+			serverErr <- fmt.Errorf("expected ML-KEM-768 pubkey len %d, got %d", MLKEM768PubKeyLen, len(parsed.ClientMLKEMPub))
+			return
+		}
+
+		sPriv, sPub, err := GenerateX25519KeyPair()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		x25519Shared, err := ComputeECDH(sPriv, parsed.ClientPub)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		ek, err := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		mlkemShared, mlkemCT := ek.Encapsulate()
+		sharedSecret := append(mlkemShared, x25519Shared...)
+		serverKeyShare := append(mlkemCT, sPub...)
+
+		transcriptHash := ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
+		cKey, sKey, cIV, sIV, err := DeriveSessionKeysWithTranscript(sharedSecret, masterKey, transcriptHash)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+
+		serverHello := BuildAuthenticatedServerHello(masterKey, sPub, mlkemCT, parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub)
+		if _, err := serverConn.Write(serverHello); err != nil {
+			serverErr <- err
+			return
+		}
+
+		fc, err := NewSecureFrameConn(serverConn, sKey, sIV, cKey, cIV)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		fc.EncapsulateTLS = true
+
+		if err := fc.WriteFrame(0, FramePong, RandomBytes(32)); err != nil {
+			serverErr <- err
+			return
+		}
+		_, fType, _, err := fc.ReadFrame()
+		if err != nil || fType != FramePong {
+			serverErr <- fmt.Errorf("client confirmation failed: %v", err)
+			return
+		}
+		serverErr <- nil
+	}()
+
+	hsRes, err := PerformClientHandshake(clientConn, masterKey, sni, false, 64, 0)
+	if err != nil {
+		t.Fatalf("PerformClientHandshake failed: %v", err)
+	}
+	if !hsRes.UsedMLKEM {
+		t.Fatalf("Expected X25519MLKEM768 hybrid key exchange to be used")
+	}
+
+	cKey, sKey, cIV, sIV, err := DeriveSessionKeysWithTranscript(hsRes.SharedSecret, masterKey, hsRes.TranscriptHash)
+	if err != nil {
+		t.Fatalf("DeriveSessionKeysWithTranscript failed: %v", err)
+	}
+
+	fc, err := NewSecureFrameConn(clientConn, cKey, cIV, sKey, sIV)
+	if err != nil {
+		t.Fatalf("NewSecureFrameConn failed: %v", err)
+	}
+	fc.EncapsulateTLS = true
+
+	_, fType, _, err := fc.ReadFrame()
+	if err != nil || fType != FramePong {
+		t.Fatalf("server confirmation failed: %v", err)
+	}
+	if _, err := clientConn.Write([]byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}); err != nil {
+		t.Fatalf("client CCS write failed: %v", err)
+	}
+	if err := fc.WriteFrame(0, FramePong, RandomBytes(32)); err != nil {
+		t.Fatalf("client confirmation write failed: %v", err)
+	}
+
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server goroutine failed: %v", err)
+	}
+}
+
+func TestServerAuthenticationRejectsMITM(t *testing.T) {
+	masterKey := []byte("01234567890123456789012345678901")
+	attackerKey := []byte("attackerattackerattackerattacker")
+
+	_, cPub, _ := GenerateX25519KeyPair()
+	dk, _ := mlkem.GenerateKey768()
+	cMLKEM := dk.EncapsulationKey().Bytes()
+
+	pkt, sessionID, err := buildClientHelloWithSessionID("www.microsoft.com", masterKey, cPub, cMLKEM, 32, 0)
+	if err != nil {
+		t.Fatalf("buildClientHelloWithSessionID failed: %v", err)
+	}
+	parsed, err := ParseClientHello(pkt)
+	if err != nil {
+		t.Fatalf("ParseClientHello failed: %v", err)
+	}
+
+	_, sPub, _ := GenerateX25519KeyPair()
+	ek, _ := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
+	_, ct := ek.Encapsulate()
+
+	// 1. Unauthenticated legacy ServerHello must be rejected
+	unauthSH := BuildServerHello(sPub, sessionID)
+	if _, err := ParseAndVerifyServerHello(unauthSH, masterKey, sessionID, cPub, cMLKEM); err == nil {
+		t.Fatalf("Expected unauthenticated ServerHello to be rejected")
+	}
+
+	// 2. ServerHello signed with wrong masterKey (MITM) must be rejected
+	mitmSH := BuildAuthenticatedServerHello(attackerKey, sPub, ct, sessionID, cPub, cMLKEM)
+	if _, err := ParseAndVerifyServerHello(mitmSH, masterKey, sessionID, cPub, cMLKEM); err == nil {
+		t.Fatalf("Expected MITM ServerHello signed with wrong key to be rejected")
+	}
+
+	// 3. Valid ServerHello with tampered ServerRandom byte must be rejected
+	validSH := BuildAuthenticatedServerHello(masterKey, sPub, ct, sessionID, cPub, cMLKEM)
+	validSH[12] ^= 0xff // flip byte in ServerRandom
+	if _, err := ParseAndVerifyServerHello(validSH, masterKey, sessionID, cPub, cMLKEM); err == nil {
+		t.Fatalf("Expected tampered ServerHello to be rejected")
 	}
 }

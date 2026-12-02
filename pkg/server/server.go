@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/mlkem"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -196,38 +197,74 @@ func (s *Server) handleConnection(clientConn net.Conn) {
 		log.Printf("[Auth-OK] Valid ShadowStar handshake from %s (SNI: %s)", clientConn.RemoteAddr(), parsed.SNI)
 	}
 
-	// Generate Server's Ephemeral Keypair
+	// Generate Server's Ephemeral X25519 Keypair
 	serverPriv, serverPub, err := protocol.GenerateX25519KeyPair()
 	if err != nil {
 		log.Printf("[ShadowStar-Server] KeyGen error: %v", err)
 		return
 	}
 
-	// Compute Shared Secret via ECDH
-	sharedSecret, err := protocol.ComputeECDH(serverPriv, parsed.ClientPub)
+	// Compute X25519 Shared Secret via ECDH
+	x25519Shared, err := protocol.ComputeECDH(serverPriv, parsed.ClientPub)
 	if err != nil {
 		log.Printf("[ShadowStar-Server] ECDH error: %v", err)
 		return
 	}
 
-	// Derive Bidirectional Session Keys
-	clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeys(sharedSecret, activeKey)
+	// Perform ML-KEM-768 encapsulation if client sent X25519MLKEM768 hybrid share
+	sharedSecret := x25519Shared
+	var mlkemCiphertext []byte
+	serverKeyShare := serverPub
+	if len(parsed.ClientMLKEMPub) == protocol.MLKEM768PubKeyLen {
+		ek, err := mlkem.NewEncapsulationKey768(parsed.ClientMLKEMPub)
+		if err != nil {
+			s.redirectToFallback(clientConn, fullHello)
+			return
+		}
+		var mlkemShared []byte
+		mlkemShared, mlkemCiphertext = ek.Encapsulate()
+		sharedSecret = make([]byte, len(mlkemShared)+len(x25519Shared))
+		copy(sharedSecret, mlkemShared)
+		copy(sharedSecret[len(mlkemShared):], x25519Shared)
+
+		serverKeyShare = make([]byte, protocol.MLKEM768HybridServerShareLen)
+		copy(serverKeyShare[:protocol.MLKEM768CiphertextLen], mlkemCiphertext)
+		copy(serverKeyShare[protocol.MLKEM768CiphertextLen:], serverPub)
+	}
+
+	// Derive Bidirectional Session Keys bound to handshake transcript
+	transcriptHash := protocol.ComputeTranscriptHash(parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub, serverKeyShare)
+	clientKey, serverKey, clientIV, serverIV, err := protocol.DeriveSessionKeysWithTranscript(sharedSecret, activeKey, transcriptHash)
 	if err != nil {
 		log.Printf("[ShadowStar-Server] DeriveSessionKeys error: %v", err)
 		return
 	}
 
-	// Send ServerHello to complete TLS mimicry
-	serverHello := protocol.BuildServerHello(serverPub, parsed.SessionID)
+	// Send authenticated ServerHello + ChangeCipherSpec
+	serverHello := protocol.BuildAuthenticatedServerHello(activeKey, serverPub, mlkemCiphertext, parsed.SessionID, parsed.ClientPub, parsed.ClientMLKEMPub)
 	if _, err := clientConn.Write(serverHello); err != nil {
 		log.Printf("[ShadowStar-Server] ServerHello write error: %v", err)
 		return
 	}
 
-	// Initialize secure frame connection
+	// Initialize secure frame connection with TLS 1.3 ApplicationData record encapsulation
 	frameConn, err := protocol.NewSecureFrameConn(clientConn, serverKey, serverIV, clientKey, clientIV)
 	if err != nil {
 		log.Printf("[ShadowStar-Server] FrameConn error: %v", err)
+		return
+	}
+	frameConn.EncapsulateTLS = true
+
+	// Send encrypted server key-confirmation record (mimics TLS 1.3 encrypted server flight)
+	if err := frameConn.WriteFrame(0, protocol.FramePong, protocol.RandomBytes(64)); err != nil {
+		return
+	}
+
+	// Wait for client's encrypted key-confirmation record (Client Finished)
+	_ = clientConn.SetReadDeadline(time.Now().Add(7 * time.Second))
+	_, fType, _, err := frameConn.ReadFrame()
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if err != nil || fType != protocol.FramePong {
 		return
 	}
 
